@@ -5,7 +5,7 @@
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sapling.sql
-#define SCHEMA_VERSION	"0.8.0"
+#define SCHEMA_VERSION	"0.8.5"
 
 // Node kinds, Redwood's e_tree_kind ids (db/sapling.sql)
 enum tree_kind {
@@ -63,6 +63,17 @@ enum sem_rel {
 	SR_argument	= 5,
 	SR_return	= 6,
 	SR_member	= 7
+};
+
+// [Claude] Symbol scopes, e_symbol_scope
+enum symbol_scope {
+	SC_unknown	= 0,
+	SC_global	= 1,
+	SC_file		= 2,
+	SC_local	= 3,
+	SC_local_static	= 4,
+	SC_parameter	= 5,
+	SC_field	= 6
 };
 
 // cfg_edges.flags bits
@@ -133,10 +144,13 @@ struct call_site {
 };
 
 ////////////////////
-// [Claude] A reference to (or the declaration of) a variable, parameter, field or function in an expression,
-// at its expansion location; usr and name are the referenced declaration's
+// [Claude] A reference to (or the declaration of) a variable, parameter, field or function, at its file
+// location (where a macro argument is written, else the expansion site); usr, name, scope and param_pos are the
+// referenced declaration's
 struct occurrence {
 	enum symbol_kind	kind;
+	enum symbol_scope	scope;
+	int			param_pos;	// a parameter's position, from 1; 0 otherwise
 	char			*usr;
 	char			*name;
 	long			file_id;
@@ -148,6 +162,7 @@ struct occurrence {
 struct srg_edge {
 	long		a, b;
 	enum sem_rel	kind;
+	int		arg_pos;	// argument edges: the argument's position, from 1; 0 otherwise
 };
 
 ////////////////////
@@ -165,6 +180,7 @@ struct function_data {
 	GArray		*gotos;		// long, goto nodes whose label is resolved after the walk
 	GArray		*occurrences;	// struct occurrence [Claude]
 	GArray		*srg_edges;	// struct srg_edge [Claude]
+	long		self_occ;	// the function's own name in occurrences, for return edges; NONE without one [Claude]
 
 	long		entry, exit;
 };
@@ -194,6 +210,7 @@ struct sql_statements {
 	sqlite3_stmt	*occurrence_insert;	// [Claude]
 	sqlite3_stmt	*occurrence_find;	// [Claude]
 	sqlite3_stmt	*srg_edge_insert;	// [Claude]
+	sqlite3_stmt	*symbol_scope_set;	// [Claude]
 };
 
 ////////////////////
@@ -253,6 +270,7 @@ enum symbol_kind	callee_kind(CXCursor);					// [Claude] exported for srg.c
 
 // srg.c [Claude]
 void		build_function_srg(struct collector *, struct function_data *);
+int		build_file_scope_srg(struct collector *, CXCursor);
 
 // cfg.c
 void		build_function_cfg(struct function_data *);
@@ -266,6 +284,7 @@ int		sql_tu_is_current(struct collector *, long, GBytes *, long *);
 int		sql_delete_tu(sqlite3 *, long);
 long		sql_insert_tu(struct collector *, long, GBytes *);
 int		sql_insert_function(struct collector *, struct function_data *);
+int		sql_insert_srg(struct collector *, GArray *, GArray *);			// [Claude]
 long		sql_find_function(struct collector *, const char *, long);
 long		sql_symbol_id(struct collector *, enum symbol_kind, const char *, const char *);
 int		sql_add_tu_function(struct collector *, long);

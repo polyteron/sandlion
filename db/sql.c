@@ -187,7 +187,10 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->occurrence_find,
 		"SELECT id FROM \"sym_locations\" WHERE file_id = ? AND line = ? AND col = ? AND symbol_id = ?;");
 	result |= prepare(db, &sql->srg_edge_insert,
-		"INSERT OR IGNORE INTO \"srg_edges\" (occ_a_id, occ_b_id, reltype_id) VALUES (?,?,?);");
+		"INSERT OR IGNORE INTO \"srg_edges\" (occ_a_id, occ_b_id, reltype_id, arg_pos) VALUES (?,?,?,?);");
+	// a symbol's scope is set by the first occurrence that knows it
+	result |= prepare(db, &sql->symbol_scope_set,
+		"UPDATE \"symbols\" SET e_symbol_scope = ?, param_pos = ? WHERE id = ? AND e_symbol_scope = 0;");
 
 	return result;
 }
@@ -296,6 +299,7 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 
 	sqlite3_stmt	*kept = NULL, *move_function = NULL, *move_skipped = NULL, *dead = NULL, *drop_tree = NULL;
 	sqlite3_stmt	*drop_srg_edges = NULL, *drop_occurrences = NULL;	// [Claude]
+	sqlite3_stmt	*drop_file_edges = NULL, *drop_file_occurrences = NULL;	// [Claude]
 	GArray		*moved = g_array_new(FALSE, FALSE, sizeof(struct moved_function));
 	GArray		*gone  = g_array_new(FALSE, FALSE, sizeof(struct dead_function));
 	char		*text;
@@ -327,6 +331,17 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 	result |= prepare(db, &drop_occurrences,
 		"DELETE FROM \"sym_locations\" WHERE " IN_EXTENT ";");
 #undef IN_EXTENT
+	// [Claude] file-scope occurrences in the TU's own source file: those outside every function's extent (a
+	// header's are shared by the TUs that include it and stay)
+#define FILE_SCOPE "SELECT o.id FROM \"sym_locations\" o WHERE o.file_id = (SELECT file_id FROM \"translation_units\" WHERE id = ?1) " \
+	"AND NOT EXISTS (SELECT 1 FROM \"functions\" f WHERE f.file_id = o.file_id " \
+	"AND (o.line > f.begin_line OR (o.line = f.begin_line AND o.col >= f.begin_col)) " \
+	"AND (o.line < f.end_line OR (o.line = f.end_line AND o.col < f.end_col)))"
+	result |= prepare(db, &drop_file_edges,
+		"DELETE FROM \"srg_edges\" WHERE occ_a_id IN (" FILE_SCOPE ");");
+	result |= prepare(db, &drop_file_occurrences,
+		"DELETE FROM \"sym_locations\" WHERE id IN (" FILE_SCOPE ");");
+#undef FILE_SCOPE
 
 	// read the definitions to move first, then move them: the query reads the rows being updated
 	if(result == SQLITE_OK) {
@@ -391,6 +406,13 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 		}
 	}
 
+	// [Claude] then the TU's file-scope rows, edges first
+	sqlite3_stmt *file_drops[2] = { drop_file_edges, drop_file_occurrences };
+	for(int j = 0; j < 2 && result == SQLITE_OK; j++) {
+		sqlite3_bind_int64(file_drops[j], 1, tu_id);
+		result = step_done(db, file_drops[j], "removal of file-scope SRG rows") ? 1 : SQLITE_OK;
+	}
+
 	sqlite3_finalize(kept);
 	sqlite3_finalize(move_function);
 	sqlite3_finalize(move_skipped);
@@ -398,6 +420,8 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 	sqlite3_finalize(drop_tree);
 	sqlite3_finalize(drop_srg_edges);	// [Claude]
 	sqlite3_finalize(drop_occurrences);	// [Claude]
+	sqlite3_finalize(drop_file_edges);	// [Claude]
+	sqlite3_finalize(drop_file_occurrences);	// [Claude]
 	g_array_free(moved, TRUE);
 	g_array_free(gone, TRUE);
 
@@ -625,14 +649,33 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		errors += step_done(db, sql->call_insert, "a call");
 	}
 
-	// [Claude] occurrence ids come from the database; one already there (a macro expansion naming the symbol
-	// more than once) is reused
-	long *occ_ids = g_new(long, fd->occurrences->len + 1);
-	for(unsigned int i = 0; i < fd->occurrences->len; i++) {
-		struct occurrence *occ = &g_array_index(fd->occurrences, struct occurrence, i);
+	errors += sql_insert_srg(coll, fd->occurrences, fd->srg_edges);		// [Claude]
+
+	return errors;
+}
+
+/////////////////////////////////
+// [Claude] Occurrences (struct occurrence) and SRG edges (struct srg_edge, indexes into occurrences) of a
+// function or a file-scope declaration; returns the number of errors
+int sql_insert_srg(struct collector *coll, GArray *occurrences, GArray *srg_edges) {
+
+	struct sql_statements	*sql = &coll->sql;
+	sqlite3			*db = coll->db;
+	int			errors = 0;
+
+	// occurrence ids come from the database; one already there (a macro body naming the symbol more than
+	// once, a header's file-scope declaration another TU stored) is reused
+	long *occ_ids = g_new(long, occurrences->len + 1);
+	for(unsigned int i = 0; i < occurrences->len; i++) {
+		struct occurrence *occ = &g_array_index(occurrences, struct occurrence, i);
 		long symbol_id = sql_symbol_id(coll, occ->kind, occ->usr, occ->name);
 
 		occ_ids[i] = NONE;
+
+		sqlite3_bind_int(sql->symbol_scope_set, 1, occ->scope);
+		sqlite3_bind_int(sql->symbol_scope_set, 2, occ->param_pos);
+		sqlite3_bind_int64(sql->symbol_scope_set, 3, symbol_id);
+		errors += step_done(db, sql->symbol_scope_set, "a symbol's scope");
 
 		sqlite3_bind_int64(sql->occurrence_insert, 1, symbol_id);
 		sqlite3_bind_int64(sql->occurrence_insert, 2, occ->file_id);
@@ -657,9 +700,9 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		sqlite3_reset(sql->occurrence_find);
 	}
 
-	// [Claude] adirectional: stored once, lower occurrence id first; an edge collapsed onto one occurrence is dropped
-	for(unsigned int i = 0; i < fd->srg_edges->len; i++) {
-		struct srg_edge *edge = &g_array_index(fd->srg_edges, struct srg_edge, i);
+	// adirectional: stored once, lower occurrence id first; an edge collapsed onto one occurrence is dropped
+	for(unsigned int i = 0; i < srg_edges->len; i++) {
+		struct srg_edge *edge = &g_array_index(srg_edges, struct srg_edge, i);
 		long a = occ_ids[edge->a];
 		long b = occ_ids[edge->b];
 
@@ -669,6 +712,7 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		sqlite3_bind_int64(sql->srg_edge_insert, 1, a < b ? a : b);
 		sqlite3_bind_int64(sql->srg_edge_insert, 2, a < b ? b : a);
 		sqlite3_bind_int(sql->srg_edge_insert, 3, edge->kind);
+		sqlite3_bind_int(sql->srg_edge_insert, 4, edge->arg_pos);
 		errors += step_done(db, sql->srg_edge_insert, "an SRG edge");
 	}
 	g_free(occ_ids);

@@ -147,29 +147,46 @@ static int collect_function(struct collector *coll, CXCursor cursor) {
 }
 
 ////////////////////
+// [Claude] the native-file test, moved out of tu_visitor so file-scope declarations share it
+// Whether a top-level cursor is from a native file (always, with -a)
+static int cursor_is_native(struct collector *coll, CXCursor cursor) {
+
+	CXFile		file;
+	unsigned int	line, col, offset;
+
+	if(coll->all_functions)
+		return 1;
+
+	clang_getExpansionLocation(clang_getCursorLocation(cursor), &file, &line, &col, &offset);
+	if(file == NULL)
+		return 0;
+
+	char *path = cxfile_path(file);
+	int native = path_is_native(coll, path);
+	g_free(path);
+
+	return native;
+}
+
+////////////////////
 // Function definitions at the top level of the TU, from native files unless -a
+// [Claude] and file-scope variable declarations, for the SRG
 static enum CXChildVisitResult tu_visitor(CXCursor cursor, CXCursor parent, CXClientData data) {
 
 	struct collector *coll = data;
 
+	// [Claude]
+	if(clang_getCursorKind(cursor) == CXCursor_VarDecl) {
+		if(cursor_is_native(coll, cursor))
+			build_file_scope_srg(coll, cursor);
+		return CXChildVisit_Continue;
+	}
+
 	if(clang_getCursorKind(cursor) != CXCursor_FunctionDecl || !clang_isCursorDefinition(cursor))
 		return CXChildVisit_Continue;
 
-	if(!coll->all_functions) {
-		CXFile		file;
-		unsigned int	line, col, offset;
-
-		clang_getExpansionLocation(clang_getCursorLocation(cursor), &file, &line, &col, &offset);
-		if(file == NULL)
-			return CXChildVisit_Continue;
-
-		char *path = cxfile_path(file);
-		int native = path_is_native(coll, path);
-		g_free(path);
-
-		if(!native)
-			return CXChildVisit_Continue;
-	}
+	if(!cursor_is_native(coll, cursor))			// [Claude] was inline
+		return CXChildVisit_Continue;
 
 	// a definition already stored (a header's, collected by an earlier TU) is only recorded as defined here;
 	// its file is the one its extent starts in, as collect_function stores it

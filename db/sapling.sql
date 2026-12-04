@@ -191,6 +191,24 @@ INSERT INTO "e_symbol_kind" (id, label) VALUES
 	(3,'field'),
 	(4,'other');
 
+-- [Claude] where a symbol is visible, from its declaration's linkage, storage class and kind
+----------------------------------------
+DROP TABLE IF EXISTS "e_symbol_scope";
+----------------------------------------
+CREATE TABLE "e_symbol_scope" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL
+) STRICT;
+----------
+INSERT INTO "e_symbol_scope" (id, label) VALUES
+	(0,'unknown'),		-- not resolved yet, or no declaration seen
+	(1,'global'),		-- external linkage
+	(2,'file'),		-- internal linkage: file-scope static
+	(3,'local'),		-- block scope, automatic or register
+	(4,'local static'),	-- block scope, static
+	(5,'parameter'),
+	(6,'field');
+
 -- Every USR named once: defined functions and every callee, including those no TU defines and the
 -- variables, parameters and fields calls through a pointer go through
 ----------------------------------------
@@ -200,7 +218,10 @@ CREATE TABLE "symbols" (
 	id		INTEGER PRIMARY KEY,
 	e_symbol_kind	INTEGER NOT NULL REFERENCES e_symbol_kind(id),
 	usr		TEXT NOT NULL UNIQUE,
-	name		TEXT NOT NULL
+	name		TEXT NOT NULL,
+	-- [Claude] scope; a parameter's position in its function, from 1 (0 for everything else)
+	e_symbol_scope	INTEGER NOT NULL DEFAULT 0 REFERENCES e_symbol_scope(id),
+	param_pos	INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- One row per definition: a function defined in a header (static inline) is stored once, by the first TU
@@ -330,8 +351,9 @@ CREATE INDEX "calls_callee" ON "calls" (callee_id);
 ----------------------------------------
 DROP TABLE IF EXISTS "sym_locations"; 
 ----------------------------------------
--- [Claude] one row per symbol reference (occurrence); srg_edges join occurrences. A macro expansion's references
--- all sit at the expansion location, so a symbol referenced there more than once is one occurrence
+-- [Claude] one row per symbol reference or declaration (occurrence), in function bodies and at file scope;
+-- srg_edges join occurrences. A reference written as a macro argument sits where it is written; one in a
+-- macro's body sits at the expansion site, so a symbol referenced there more than once is one occurrence
 CREATE TABLE "sym_locations" (
 	id		INTEGER PRIMARY KEY,
 	symbol_id	INTEGER NOT NULL REFERENCES symbols(id),
@@ -378,8 +400,10 @@ CREATE TABLE "srg_edges" (
 	occ_a_id	INTEGER NOT NULL REFERENCES sym_locations(id),
 	occ_b_id	INTEGER NOT NULL REFERENCES sym_locations(id),
 	reltype_id	INTEGER NOT NULL REFERENCES e_sem_rel_type(id),
+	-- [Claude] an argument edge's argument position, from 1, matching the callee's symbols.param_pos; 0 for other kinds
+	arg_pos		INTEGER NOT NULL DEFAULT 0,
 
 	CHECK (occ_a_id < occ_b_id),
-	PRIMARY KEY (occ_a_id, occ_b_id, reltype_id)
+	PRIMARY KEY (occ_a_id, occ_b_id, reltype_id, arg_pos)
 ) WITHOUT ROWID, STRICT;
 

@@ -11,15 +11,22 @@
 //	c ? a : b			no edges among c, a and b (second order); all pass up, c's occurrences
 //					marked as the condition: what the result goes to is selected by c, copied from
 //					a or b
-//	[]				subscript: the array side with the index side
-//	. ->				member: the base with the field
-//	call				argument: the callee with each argument's occurrences; only the callee passes
-//					up, marked as the call's result; arguments are not related to each other
+//	[]				subscript: the array side with the index side; only the array side passes up
+//	. ->				member: the base with the field; only the field passes up
+//	call				argument: the callee with each argument's occurrences, with the argument's
+//					position (from 1); only the callee passes up, marked as the call's result;
+//					arguments are not related to each other
 //	& *				mark the occurrences passing through them
+//	return x			return: x's occurrences with the function's own name
 //
 // Anything else (, casts, parens, other unary operators, GNU's two-operand ?:) passes its operands' occurrences up with no
-// edges between them. A variable declared with an initializer is an occurrence at its name, related to the
-// initializer as by =. Nothing passes out of a statement.
+// edges between them. Every declaration of a variable or parameter is an occurrence at its name, a variable's
+// related to its initializer as by =; a function definition's name is one too. Nothing passes out of a statement.
+//
+// File-scope variable declarations (build_file_scope_srg) are walked the same way, each on its own.
+//
+// An occurrence sits at its file location: where it is written, for a reference passed to a macro as an
+// argument; at the expansion site, for one in the macro's body.
 
 #include<stdio.h>
 #include<glib.h>
@@ -41,6 +48,42 @@ struct srg_ref {
 static GArray *	srg_walk(struct collector *, struct function_data *, CXCursor);
 
 ////////////////////
+// Scope of a declaration, from its kind, linkage and storage class; a parameter's position, from 1, into *pos
+static enum symbol_scope decl_scope(CXCursor decl, int *pos) {
+
+	*pos = 0;
+
+	switch(clang_getCursorKind(decl)) {
+		case CXCursor_FieldDecl:
+			return SC_field;
+
+		case CXCursor_ParmDecl: {
+			CXCursor function = clang_getCursorSemanticParent(decl);
+			int	 n_args = clang_Cursor_getNumArguments(function);
+
+			for(int i = 0; i < n_args; i++)
+				if(clang_equalCursors(clang_Cursor_getArgument(function, i), decl))
+					*pos = i + 1;
+			return SC_parameter;
+		}
+
+		case CXCursor_FunctionDecl:
+		case CXCursor_VarDecl:
+			switch(clang_getCursorLinkage(decl)) {
+				case CXLinkage_External:
+				case CXLinkage_UniqueExternal:	return SC_global;
+				case CXLinkage_Internal:	return SC_file;
+				case CXLinkage_NoLinkage:
+					return clang_Cursor_getStorageClass(decl) == CX_SC_Static ? SC_local_static : SC_local;
+				default:			return SC_unknown;
+			}
+
+		default:
+			return SC_unknown;
+	}
+}
+
+////////////////////
 // Occurrence of a referenced declaration at a cursor's location; NONE when the declaration is not a variable,
 // parameter, field or function, or has no USR
 static long add_occurrence(struct collector *coll, struct function_data *fd, CXCursor cursor, CXCursor decl) {
@@ -60,7 +103,10 @@ static long add_occurrence(struct collector *coll, struct function_data *fd, CXC
 		CXFile			file;
 		unsigned int		offset;
 
-		clang_getExpansionLocation(clang_getCursorLocation(cursor), &file, &occ.line, &occ.col, &offset);
+		occ.scope = decl_scope(decl, &occ.param_pos);
+
+		// where a macro argument is written, else the expansion site (was clang_getExpansionLocation)
+		clang_getFileLocation(clang_getCursorLocation(cursor), &file, &occ.line, &occ.col, &offset);
 		occ.file_id = file_id_for(coll, file);
 		occ.usr	    = g_strdup(usr);
 		occ.name    = g_strdup(clang_getCString(cxname));
@@ -106,7 +152,7 @@ static void relate(struct function_data *fd, GArray *a, GArray *b, enum sem_rel 
 		for(unsigned int j = 0; j < b->len; j++) {
 			struct srg_ref	*rb = &g_array_index(b, struct srg_ref, j);
 			unsigned int	marks = ra->flags | rb->flags;
-			struct srg_edge	edge = { .a = ra->occ, .b = rb->occ, .kind = kind };
+			struct srg_edge	edge = { .a = ra->occ, .b = rb->occ, .kind = kind, .arg_pos = 0 };
 
 			if(ra->occ == rb->occ)
 				continue;
@@ -203,9 +249,15 @@ static void srg_call(struct collector *coll, struct function_data *fd, CXCursor 
 		GArray *callee = srg_walk(coll, fd, g_array_index(children, CXCursor, 0));
 
 		for(unsigned int i = 1; i < children->len; i++) {
-			GArray *arg = srg_walk(coll, fd, g_array_index(children, CXCursor, i));
+			GArray		*arg = srg_walk(coll, fd, g_array_index(children, CXCursor, i));
+			unsigned int	first = fd->srg_edges->len;
+
 			relate(fd, callee, arg, SR_argument);
 			g_array_free(arg, TRUE);
+
+			// the edges just added are this argument's: child i is argument i, from 1
+			for(unsigned int j = first; j < fd->srg_edges->len; j++)
+				g_array_index(fd->srg_edges, struct srg_edge, j).arg_pos = i;
 		}
 
 		for(unsigned int i = 0; i < callee->len; i++)
@@ -226,6 +278,23 @@ static GArray * srg_walk(struct collector *coll, struct function_data *fd, CXCur
 	GArray			*children;
 	enum CXCursorKind	kind = clang_getCursorKind(cursor);
 
+	// return x: x's occurrences with the function's own name; nothing passes out of it
+	if(kind == CXCursor_ReturnStmt) {
+		GArray *self = g_array_new(FALSE, FALSE, sizeof(struct srg_ref));
+
+		append_ref(self, fd->self_occ, 0);
+		children = cursor_children(cursor);
+		for(unsigned int i = 0; i < children->len; i++) {
+			GArray *value = srg_walk(coll, fd, g_array_index(children, CXCursor, i));
+			relate(fd, value, self, SR_return);
+			g_array_free(value, TRUE);
+		}
+		g_array_free(children, TRUE);
+		g_array_free(self, TRUE);
+
+		return refs;
+	}
+
 	// a statement ends its expressions: walked for their edges, nothing passes out of it
 	if(clang_isStatement(kind)) {
 		children = cursor_children(cursor);
@@ -241,23 +310,33 @@ static GArray * srg_walk(struct collector *coll, struct function_data *fd, CXCur
 			append_ref(refs, add_occurrence(coll, fd, cursor, clang_getCursorReferenced(cursor)), 0);
 			break;
 
-		// base . field: the base's occurrences (its only child) with the field's, at the field name
+		// base . field: the base's occurrences (its only child) with the field's, at the field name; only the
+		// field passes up
 		case CXCursor_MemberRefExpr: {
-			GArray *field = g_array_new(FALSE, FALSE, sizeof(struct srg_ref));
+			GArray *base = g_array_new(FALSE, FALSE, sizeof(struct srg_ref));
 
 			children = cursor_children(cursor);
 			for(unsigned int i = 0; i < children->len; i++)
-				take_refs(refs, srg_walk(coll, fd, g_array_index(children, CXCursor, i)));
+				take_refs(base, srg_walk(coll, fd, g_array_index(children, CXCursor, i)));
 			g_array_free(children, TRUE);
 
-			append_ref(field, add_occurrence(coll, fd, cursor, clang_getCursorReferenced(cursor)), 0);
-			relate(fd, refs, field, SR_member);
-			take_refs(refs, field);
+			append_ref(refs, add_occurrence(coll, fd, cursor, clang_getCursorReferenced(cursor)), 0);
+			relate(fd, base, refs, SR_member);
+			g_array_free(base, TRUE);
 			break;
 		}
 
+		// array [ index ]: related as subscript; only the array side (the first child) passes up
 		case CXCursor_ArraySubscriptExpr:
-			srg_binary(coll, fd, cursor, SR_subscript, refs);
+			children = cursor_children(cursor);
+			if(children->len == 2) {
+				GArray *index = srg_walk(coll, fd, g_array_index(children, CXCursor, 1));
+
+				take_refs(refs, srg_walk(coll, fd, g_array_index(children, CXCursor, 0)));
+				relate(fd, refs, index, SR_subscript);
+				g_array_free(index, TRUE);
+			}
+			g_array_free(children, TRUE);
 			break;
 
 		case CXCursor_BinaryOperator:
@@ -297,21 +376,26 @@ static GArray * srg_walk(struct collector *coll, struct function_data *fd, CXCur
 			g_array_free(children, TRUE);
 			break;
 
-		// the variable at its name, with its initializer as by =; nothing passes out of a declaration
+		// the variable at its name, with any initializer as by =; nothing passes out of a declaration
 		case CXCursor_VarDecl: {
-			CXCursor init = clang_Cursor_getVarDeclInitializer(cursor);
+			CXCursor	init = clang_Cursor_getVarDeclInitializer(cursor);
+			GArray		*var = g_array_new(FALSE, FALSE, sizeof(struct srg_ref));
 
+			append_ref(var, add_occurrence(coll, fd, cursor, cursor), 0);
 			if(!clang_Cursor_isNull(init)) {
-				GArray *var  = g_array_new(FALSE, FALSE, sizeof(struct srg_ref));
 				GArray *vals = srg_walk(coll, fd, init);
 
-				append_ref(var, add_occurrence(coll, fd, cursor, cursor), 0);
 				relate(fd, var, vals, SR_copy);
-				g_array_free(var, TRUE);
 				g_array_free(vals, TRUE);
 			}
+			g_array_free(var, TRUE);
 			break;
 		}
+
+		// a parameter at its name
+		case CXCursor_ParmDecl:
+			add_occurrence(coll, fd, cursor, cursor);
+			break;
 
 		default:
 			children = cursor_children(cursor);
@@ -324,10 +408,39 @@ static GArray * srg_walk(struct collector *coll, struct function_data *fd, CXCur
 }
 
 ////////////////////
-// Occurrences and SRG edges of a function definition, into fd->occurrences and fd->srg_edges
+// Occurrences and SRG edges of a function definition, into fd->occurrences and fd->srg_edges; its own name
+// first, for its return edges
 void build_function_srg(struct collector *coll, struct function_data *fd) {
 
+	fd->self_occ = add_occurrence(coll, fd, fd->cursor, fd->cursor);
 	g_array_free(srg_walk(coll, fd, fd->cursor), TRUE);
 
 	return;
+}
+
+////////////////////
+// Occurrences and SRG edges of one file-scope variable declaration, inserted at once: there is no function to
+// carry them. A header's declaration is walked by every TU that includes it; the inserts keep one copy
+// Returns the number of errors
+int build_file_scope_srg(struct collector *coll, CXCursor cursor) {
+
+	struct function_data	fd = {
+		.occurrences	= g_array_new(FALSE, FALSE, sizeof(struct occurrence)),
+		.srg_edges	= g_array_new(FALSE, FALSE, sizeof(struct srg_edge)),
+		.self_occ	= NONE
+	};
+	int			errors;
+
+	g_array_free(srg_walk(coll, &fd, cursor), TRUE);
+	errors = sql_insert_srg(coll, fd.occurrences, fd.srg_edges);
+
+	for(unsigned int i = 0; i < fd.occurrences->len; i++) {
+		struct occurrence *occ = &g_array_index(fd.occurrences, struct occurrence, i);
+		g_free(occ->usr);
+		g_free(occ->name);
+	}
+	g_array_free(fd.occurrences, TRUE);
+	g_array_free(fd.srg_edges, TRUE);
+
+	return errors;
 }
