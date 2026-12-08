@@ -281,6 +281,7 @@ static int collect_tu(struct collector *coll, const char *dir, const char *sourc
 		collect_inclusions(coll);
 		clang_visitChildren(clang_getTranslationUnitCursor(coll->tu), &tu_visitor, coll);
 		collect_skipped_ranges(coll);
+		collect_macros(coll);		// [Claude]
 	}
 
 	sql_exec(coll->db, status ? "ROLLBACK;" : "COMMIT;");

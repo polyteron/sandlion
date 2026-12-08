@@ -5,7 +5,7 @@
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sapling.sql
-#define SCHEMA_VERSION	"0.8.5"
+#define SCHEMA_VERSION	"0.8.8"
 
 // Node kinds, Redwood's e_tree_kind ids (db/sapling.sql)
 enum tree_kind {
@@ -91,6 +91,22 @@ enum symbol_scope {
 
 // trees.flags bits
 #define NODE_FROM_MACRO		(1 << 0)
+
+// [Claude] macros.flags bits
+#define MACRO_FUNCTION_LIKE	(1 << 0)
+#define MACRO_VARIADIC		(1 << 1)
+#define MACRO_BUILTIN		(1 << 2)
+
+// [Claude] macro_tokens.flags bits
+#define MACRO_TOKEN_SPACE	(1 << 0)
+
+// [Claude] How an argument goes into a substitution site, e_macro_subst
+enum macro_subst {
+	MS_none		= 0,
+	MS_plain	= 1,
+	MS_stringize	= 2,
+	MS_paste	= 3
+};
 
 // No node, block or slot
 #define NONE	-1
@@ -186,6 +202,17 @@ struct function_data {
 };
 
 ////////////////////
+// [Claude] A macro body token for sql_insert_macro_tokens: a substitution site has param_pos (from 1) and its
+// kind, a macro site the definition it resolved to (site_id), NONE otherwise
+struct macro_token {
+	const char		*text;
+	int			flags;
+	int			param_pos;
+	enum macro_subst	subst;
+	long			site_id;
+};
+
+////////////////////
 // Prepared statements, db/sql.c
 struct sql_statements {
 	sqlite3_stmt	*file_find;
@@ -211,6 +238,13 @@ struct sql_statements {
 	sqlite3_stmt	*occurrence_find;	// [Claude]
 	sqlite3_stmt	*srg_edge_insert;	// [Claude]
 	sqlite3_stmt	*symbol_scope_set;	// [Claude]
+	sqlite3_stmt	*macro_find;		// [Claude] macros
+	sqlite3_stmt	*macro_insert;
+	sqlite3_stmt	*macro_param_insert;
+	sqlite3_stmt	*macro_token_insert;
+	sqlite3_stmt	*macro_use_insert;
+	sqlite3_stmt	*macro_arg_insert;
+	sqlite3_stmt	*macro_uses_stored;
 };
 
 ////////////////////
@@ -275,6 +309,9 @@ int		build_file_scope_srg(struct collector *, CXCursor);
 // cfg.c
 void		build_function_cfg(struct function_data *);
 
+// macros.cpp [Claude]
+int		collect_macros(struct collector *);
+
 // db/sql.c
 int		sql_db_open(sqlite3 **, const char *);
 int		sql_prepare(sqlite3 *, struct sql_statements *);
@@ -289,3 +326,9 @@ long		sql_find_function(struct collector *, const char *, long);
 long		sql_symbol_id(struct collector *, enum symbol_kind, const char *, const char *);
 int		sql_add_tu_function(struct collector *, long);
 int		sql_exec(sqlite3 *, const char *);
+long		sql_find_macro(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int);	// [Claude]
+long		sql_insert_macro(struct collector *, const char *, long, unsigned int, unsigned int, int, const void *, int,
+			const char **, int);									// [Claude]
+int		sql_insert_macro_tokens(struct collector *, long, const struct macro_token *, int);		// [Claude]
+long		sql_insert_macro_use(struct collector *, long, const struct extent *, const char **, int);	// [Claude]
+int		sql_macro_uses_stored(struct collector *, long);						// [Claude]
