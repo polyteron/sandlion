@@ -210,6 +210,46 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->macro_uses_stored,
 		"SELECT 1 FROM \"macro_uses\" WHERE file_id = ? AND tu_id != ? LIMIT 1;");
 
+	// [Claude] 0.9.0 types
+	result |= prepare(db, &sql->type_dv_find,
+		"SELECT id FROM \"type_derivatives\" WHERE qualifier_flags = ? AND size_array = ?;");
+	result |= prepare(db, &sql->type_dv_insert,
+		"INSERT INTO \"type_derivatives\" (qualifier_flags, size_array) VALUES (?,?);");
+	result |= prepare(db, &sql->dtype_find,
+		"SELECT id FROM \"derived_types\" WHERE root_type_id = ? AND p_definition_id = ? AND qualifier_flags = ? "
+		"AND type_chain = ?;");
+	result |= prepare(db, &sql->dtype_insert,
+		"INSERT INTO \"derived_types\" (root_type_id, p_definition_id, qualifier_flags, type_chain, resolved_dtype_id) "
+		"VALUES (?,?,?,?,?);");
+	result |= prepare(db, &sql->dtype_set_resolved,
+		"UPDATE \"derived_types\" SET resolved_dtype_id = id WHERE id = ?;");
+	result |= prepare(db, &sql->proto_find,
+		"SELECT id FROM \"prototypes\" WHERE dtype_list = ? AND is_variadic = ?;");
+	result |= prepare(db, &sql->proto_insert,
+		"INSERT INTO \"prototypes\" (dtype_list, is_variadic) VALUES (?,?);");
+	result |= prepare(db, &sql->proto_param_insert,
+		"INSERT INTO \"proto_params\" (proto_id, param_idx, dtype_id) VALUES (?,?,?);");
+	result |= prepare(db, &sql->record_find,
+		"SELECT id FROM \"records\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+	result |= prepare(db, &sql->record_insert,
+		"INSERT INTO \"records\" (tag, file_id, line, col, hash, flags, sizeof) VALUES (?,?,?,?,?,?,?);");
+	result |= prepare(db, &sql->field_insert,
+		"INSERT INTO \"fields\" (record_id, field_idx, identifier, flags, byte_offset, bit_offset, bit_width, dtype_id) "
+		"VALUES (?,?,?,?,?,?,?,?);");
+	result |= prepare(db, &sql->typedef_find,
+		"SELECT id FROM \"typedefs\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+	result |= prepare(db, &sql->typedef_insert,
+		"INSERT INTO \"typedefs\" (name, file_id, line, col, hash, typedef_chain, canonical_dtype_id) "
+		"VALUES (?,?,?,?,?,x'',0);");
+	result |= prepare(db, &sql->typedef_set,
+		"UPDATE \"typedefs\" SET typedef_chain = ?, canonical_dtype_id = ? WHERE id = ?;");
+	result |= prepare(db, &sql->enum_find,
+		"SELECT id FROM \"enumerations\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+	result |= prepare(db, &sql->enum_insert,
+		"INSERT INTO \"enumerations\" (tag, file_id, line, col, hash, base_type_id) VALUES (?,?,?,?,?,?);");
+	result |= prepare(db, &sql->enum_const_insert,
+		"INSERT INTO \"enum_constants\" (enum_id, identifier, value) VALUES (?,?,?);");
+
 	return result;
 }
 
@@ -897,4 +937,237 @@ int sql_macro_uses_stored(struct collector *coll, long file_id) {
 	sqlite3_reset(stmt);
 
 	return stored;
+}
+
+// [Claude] 0.9.0 TYPES ------------------------------------------------------------------------------------------
+
+/////////////////////////////////
+// A blob that may be empty: an empty blob, never NULL
+static void bind_blob(sqlite3_stmt *stmt, int col, const void *data, int len) {
+
+	if(len > 0)
+		sqlite3_bind_blob(stmt, col, data, len, SQLITE_TRANSIENT);
+	else
+		sqlite3_bind_zeroblob(stmt, col, 0);
+}
+
+/////////////////////////////////
+// The id a find statement returns, NONE when no row; the statement is reset
+static long step_find(sqlite3_stmt *stmt) {
+
+	long id = NONE;
+
+	if(sqlite3_step(stmt) == SQLITE_ROW)
+		id = sqlite3_column_int64(stmt, 0);
+	sqlite3_reset(stmt);
+
+	return id;
+}
+
+/////////////////////////////////
+// An insert's new row id, NONE when it fails
+static long step_insert(sqlite3 *db, sqlite3_stmt *stmt, const char *what) {
+
+	if(step_done(db, stmt, what))
+		return NONE;
+
+	return sqlite3_last_insert_rowid(db);
+}
+
+/////////////////////////////////
+long sql_type_derivative(struct collector *coll, int flags, long long size) {
+
+	struct sql_statements *sql = &coll->sql;
+
+	sqlite3_bind_int(sql->type_dv_find,   1, flags);
+	sqlite3_bind_int64(sql->type_dv_find, 2, size);
+	long id = step_find(sql->type_dv_find);
+	if(id != NONE)
+		return id;
+
+	sqlite3_bind_int(sql->type_dv_insert,   1, flags);
+	sqlite3_bind_int64(sql->type_dv_insert, 2, size);
+
+	return step_insert(coll->db, sql->type_dv_insert, "a type derivative");
+}
+
+/////////////////////////////////
+// A derived_types row, found or added; resolved 0 makes a new row its own resolved type
+long sql_derived_type(struct collector *coll, int root, long def_id, int quals, const void *chain, int len, long resolved) {
+
+	struct sql_statements *sql = &coll->sql;
+
+	sqlite3_bind_int(sql->dtype_find,   1, root);
+	sqlite3_bind_int64(sql->dtype_find, 2, def_id);
+	sqlite3_bind_int(sql->dtype_find,   3, quals);
+	bind_blob(sql->dtype_find,	    4, chain, len);
+	long id = step_find(sql->dtype_find);
+	if(id != NONE)
+		return id;
+
+	sqlite3_bind_int(sql->dtype_insert,   1, root);
+	sqlite3_bind_int64(sql->dtype_insert, 2, def_id);
+	sqlite3_bind_int(sql->dtype_insert,   3, quals);
+	bind_blob(sql->dtype_insert,	      4, chain, len);
+	if(resolved)
+		sqlite3_bind_int64(sql->dtype_insert, 5, resolved);
+	else
+		sqlite3_bind_null(sql->dtype_insert, 5);
+	id = step_insert(coll->db, sql->dtype_insert, "a derived type");
+
+	if(id != NONE && resolved == 0) {
+		sqlite3_bind_int64(sql->dtype_set_resolved, 1, id);
+		step_done(coll->db, sql->dtype_set_resolved, "a derived type's resolved type");
+	}
+
+	return id;
+}
+
+/////////////////////////////////
+// A prototype row, found or added with its parameters; list[0] is the return type
+long sql_prototype(struct collector *coll, const uint32_t *list, int n, int variadic) {
+
+	struct sql_statements *sql = &coll->sql;
+
+	bind_blob(sql->proto_find,	 1, list, n * sizeof(uint32_t));
+	sqlite3_bind_int(sql->proto_find, 2, variadic);
+	long id = step_find(sql->proto_find);
+	if(id != NONE)
+		return id;
+
+	bind_blob(sql->proto_insert,	   1, list, n * sizeof(uint32_t));
+	sqlite3_bind_int(sql->proto_insert, 2, variadic);
+	id = step_insert(coll->db, sql->proto_insert, "a prototype");
+	if(id == NONE)
+		return id;
+
+	for(int i = 1; i < n && i <= 128; i++) {
+		sqlite3_bind_int64(sql->proto_param_insert, 1, id);
+		sqlite3_bind_int(sql->proto_param_insert,   2, i - 1);
+		sqlite3_bind_int64(sql->proto_param_insert, 3, list[i]);
+		step_done(coll->db, sql->proto_param_insert, "a prototype parameter");
+	}
+
+	return id;
+}
+
+/////////////////////////////////
+// A record, typedef or enum by location and content hash; kind is 'R', 'T' or 'E'
+long sql_find_named(struct collector *coll, int kind, long file_id, unsigned int line, unsigned int col,
+		const void *hash, int hash_len) {
+
+	struct sql_statements	*sql = &coll->sql;
+	sqlite3_stmt		*stmt = kind == 'R' ? sql->record_find : kind == 'T' ? sql->typedef_find : sql->enum_find;
+
+	sqlite3_bind_int64(stmt, 1, file_id);
+	sqlite3_bind_int(stmt,   2, line);
+	sqlite3_bind_int(stmt,   3, col);
+	sqlite3_bind_blob(stmt,  4, hash, hash_len, SQLITE_TRANSIENT);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// size < 0: no definition in the TU, sizeof is NULL
+long sql_insert_record(struct collector *coll, const char *tag, long file_id, unsigned int line, unsigned int col,
+		const void *hash, int hash_len, int flags, long long size) {
+
+	sqlite3_stmt *stmt = coll->sql.record_insert;
+
+	sqlite3_bind_text(stmt,  1, tag, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 2, file_id);
+	sqlite3_bind_int(stmt,   3, line);
+	sqlite3_bind_int(stmt,   4, col);
+	sqlite3_bind_blob(stmt,  5, hash, hash_len, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt,   6, flags);
+	if(size >= 0)
+		sqlite3_bind_int64(stmt, 7, size);
+	else
+		sqlite3_bind_null(stmt, 7);
+
+	return step_insert(coll->db, stmt, "a record");
+}
+
+/////////////////////////////////
+// offset in bits, < 0 when unknown; bit_width < 0 when not a bit-field
+int sql_insert_field(struct collector *coll, long record_id, int idx, const char *name, int flags,
+		long long offset, int bit_width, long dtype_id) {
+
+	sqlite3_stmt *stmt = coll->sql.field_insert;
+
+	sqlite3_bind_int64(stmt, 1, record_id);
+	sqlite3_bind_int(stmt,   2, idx);
+	sqlite3_bind_text(stmt,  3, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt,   4, flags);
+	if(offset >= 0) {
+		sqlite3_bind_int64(stmt, 5, offset / 8);
+		sqlite3_bind_int(stmt,   6, offset % 8);
+	}
+	else {
+		sqlite3_bind_null(stmt, 5);
+		sqlite3_bind_null(stmt, 6);
+	}
+	if(bit_width >= 0)
+		sqlite3_bind_int(stmt, 7, bit_width);
+	else
+		sqlite3_bind_null(stmt, 7);
+	sqlite3_bind_int64(stmt, 8, dtype_id);
+
+	return step_done(coll->db, stmt, "a field");
+}
+
+/////////////////////////////////
+// The row goes in first, with an empty chain: its chain and canonical type (sql_set_typedef) may lead back to it
+long sql_insert_typedef(struct collector *coll, const char *name, long file_id, unsigned int line, unsigned int col,
+		const void *hash, int hash_len) {
+
+	sqlite3_stmt *stmt = coll->sql.typedef_insert;
+
+	sqlite3_bind_text(stmt,  1, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 2, file_id);
+	sqlite3_bind_int(stmt,   3, line);
+	sqlite3_bind_int(stmt,   4, col);
+	sqlite3_bind_blob(stmt,  5, hash, hash_len, SQLITE_TRANSIENT);
+
+	return step_insert(coll->db, stmt, "a typedef");
+}
+
+/////////////////////////////////
+int sql_set_typedef(struct collector *coll, long id, const void *chain, int len, long canonical) {
+
+	sqlite3_stmt *stmt = coll->sql.typedef_set;
+
+	bind_blob(stmt,		 1, chain, len);
+	sqlite3_bind_int64(stmt, 2, canonical);
+	sqlite3_bind_int64(stmt, 3, id);
+
+	return step_done(coll->db, stmt, "a typedef's chain");
+}
+
+/////////////////////////////////
+long sql_insert_enum(struct collector *coll, const char *tag, long file_id, unsigned int line, unsigned int col,
+		const void *hash, int hash_len, int base_root) {
+
+	sqlite3_stmt *stmt = coll->sql.enum_insert;
+
+	sqlite3_bind_text(stmt,  1, tag, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 2, file_id);
+	sqlite3_bind_int(stmt,   3, line);
+	sqlite3_bind_int(stmt,   4, col);
+	sqlite3_bind_blob(stmt,  5, hash, hash_len, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt,   6, base_root);
+
+	return step_insert(coll->db, stmt, "an enum");
+}
+
+/////////////////////////////////
+int sql_insert_enum_constant(struct collector *coll, long enum_id, const char *name, long long value) {
+
+	sqlite3_stmt *stmt = coll->sql.enum_const_insert;
+
+	sqlite3_bind_int64(stmt, 1, enum_id);
+	sqlite3_bind_text(stmt,  2, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 3, value);
+
+	return step_done(coll->db, stmt, "an enum constant");
 }

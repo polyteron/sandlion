@@ -2,8 +2,8 @@
 --
 -- One database per project, every TU of compile_commands.json, written by one libclang pass per TU:
 -- functions, control nodes with extents, basic blocks and CFG edges, call sites, preprocessor-skipped ranges,
--- macro definitions and uses [Claude].
--- No types, declarations or scoping. Node kinds keep Redwood's numbering.
+-- macro definitions and uses [Claude], types [Claude].
+-- No declarations or scoping yet. Node kinds keep Redwood's numbering.
 --
 -- Extents are inline: file_id, begin line/col, end line/col; lines and columns are 1-based, clang columns (bytes),
 -- the end is the position just past the last character.
@@ -174,6 +174,230 @@ CREATE TABLE "trees" (
 	flags		INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
+
+-- TYPES [Claude] 0.9.0 --------------------------------------------
+--
+-- Redwood's type tables. A TU stores the types of what it defines or references, and everything beneath
+-- them. Types have no scope and are never cleaned up.
+-- A record, typedef or enum is keyed by its declaration's expansion location plus a SHA1 of its content, so
+-- the same location compiled differently (macros, flags) is a separate row. The content hash covers the name,
+-- and for a record each field's name, offsets, bit width and type; a type that names a record, typedef or enum
+-- contributes that type's location and hash. Inside a cycle (struct node { struct node *next; }, or records
+-- pointing at each other) the types of the cycle contribute their location only.
+-- Chains and lists are blobs of uint32 ids, host byte order.
+
+----------------------------------------
+DROP TABLE IF EXISTS "root_types";
+----------------------------------------
+CREATE TABLE "root_types" (
+	id		INTEGER PRIMARY KEY,
+	specifier	TEXT,
+	-- none integer real typedef record enum function prototype va_args pointer array
+	class	 	TEXT,
+	-- 1) unsigned 2) complex
+	variation	INTEGER,
+	has_definition  INTEGER,
+	num_bytes	INTEGER
+) STRICT;
+----------
+INSERT INTO "root_types" (id, specifier, class, variation, has_definition, num_bytes) VALUES
+	(1,  'void',			'none',		0, 0, 0),
+	(2,  '_Bool',			'integer',	0, 0, 1),
+	(4,  'char',			'integer',	0, 0, 1),
+	(5,  'signed char',		'integer',	0, 0, 1),
+	(6,  'short int',		'integer',	0, 0, 2),
+	(7,  'int',			'integer',	0, 0, 4),
+	(8,  'long int',		'integer',	0, 0, 8),
+	(9,  'long long',		'integer',	0, 0, 8),
+	(10, '__int128',		'integer',	0, 0, 16),
+	(11, 'unsigned char',		'integer',	1, 0, 1),
+	(12, 'unsigned short int',	'integer',	1, 0, 2),
+	(13, 'unsigned int',		'integer',	1, 0, 4),
+	(14, 'unsigned long int',	'integer',	1, 0, 8),
+	(15, 'unsigned long long',	'integer',	1, 0, 8),
+	(16, 'float',			'real',		0, 0, 4),
+	(17, 'double',			'real',		0, 0, 8),
+	(18, 'long double',		'real',		0, 0, 16),
+	(19, 'complex float',		'real',		2, 0, 8),
+	(20, 'complex double',		'real',		2, 0, 16),
+	(21, 'complex long double',	'real',		2, 0, 32),
+	(22, 'typedef',			'typedef',	0, 1, NULL),
+	(23, 'struct',			'record',	0, 1, NULL),
+	(24, 'union',			'record',	0, 1, NULL),
+	(25, 'enum',			'enum',		0, 1, NULL),
+	-- a function type; its definition is a prototypes row, a pointer to a function adds [ptr] to the chain
+	(26, '()',			'function',	0, 1, NULL),
+	-- unused: a callback is root 26 with [ptr]
+	(27, '*()',			'prototype',	0, 1, NULL),
+	(28, 'va_list',			'va_args',	0, 0, NULL),
+	(29, '*',			'pointer',	0, 0, 8),
+	(30, '[]',			'array',	0, 0, NULL),
+	-- [Claude] builtins clang has that Redwood's list lacks
+	(31, 'unsigned __int128',	'integer',	1, 0, 16),
+	(32, '_Float16',		'real',		0, 0, 2),
+	(33, '__float128',		'real',		0, 0, 16),
+	(34, '__bf16',			'real',		0, 0, 2);
+
+-- One link of a type chain
+----------------------------------------
+DROP TABLE IF EXISTS "type_derivatives";
+----------------------------------------
+CREATE TABLE "type_derivatives" (
+	id		INTEGER PRIMARY KEY,
+	-- bits:
+	--	0	is_ptr
+	--	1	const
+	--	2	volatile
+	--	3	restrict --+ These two are mutually exclusive
+	--	4	atomic	 --|
+	--	5	is_VLA
+	--	6	is_vector	[Claude] __attribute__((vector_size)); size_array is the element count
+	qualifier_flags	INTEGER NOT NULL,
+	-- array dimension, 0 for a pointer, an incomplete array or a VLA
+	size_array	INTEGER NOT NULL DEFAULT 0,
+
+	UNIQUE(qualifier_flags, size_array)
+) STRICT;
+
+-- A type: root, the root's qualifiers, the definition it names, and the chain of derivatives over it.
+-- type_chain is outermost first: dereferencing or subscripting leaves the chain from the next index on;
+--	const char *const *p	root char, qualifier const, chain [ptr] [ptr const]
+--	int a[3][4]		root int, chain [array 3] [array 4]
+-- An empty chain is an empty blob.
+----------------------------------------
+DROP TABLE IF EXISTS "derived_types";
+----------------------------------------
+CREATE TABLE "derived_types" (
+	id			INTEGER PRIMARY KEY,
+	qualifier_flags		INTEGER NOT NULL DEFAULT 0,
+	root_type_id		INTEGER NOT NULL REFERENCES root_types(id),
+	-- records, typedefs or enumerations id by root, prototypes id for root 26; 0 for none
+	p_definition_id		INTEGER NOT NULL DEFAULT 0,
+	-- type_derivatives ids
+	type_chain		BLOB NOT NULL,
+	-- the fully resolved type (no typedefs); its own id when it has none
+	resolved_dtype_id	INTEGER,
+
+	UNIQUE(root_type_id, p_definition_id, qualifier_flags, type_chain)
+) STRICT;
+
+-- A function type: dtype_list holds the return type, then the parameters' types
+----------------------------------------
+DROP TABLE IF EXISTS "prototypes";
+----------------------------------------
+CREATE TABLE "prototypes" (
+	id		INTEGER PRIMARY KEY,
+	dtype_list	BLOB NOT NULL,
+	is_variadic	INTEGER NOT NULL DEFAULT 0,
+
+	UNIQUE(dtype_list, is_variadic)
+) STRICT;
+
+-- The parameters of dtype_list, from 0
+----------------------------------------
+DROP TABLE IF EXISTS "proto_params";
+----------------------------------------
+CREATE TABLE "proto_params" (
+	proto_id	INTEGER NOT NULL REFERENCES prototypes(id),
+	param_idx	INTEGER NOT NULL CHECK (param_idx BETWEEN 0 AND 127),
+	dtype_id	INTEGER NOT NULL REFERENCES derived_types(id),
+	PRIMARY KEY (proto_id, param_idx)
+) WITHOUT ROWID, STRICT;
+
+-- typedef_chain: the typedef layers the type goes through, outermost first, ending before the first type
+-- without a typedef root (empty when the typedef names such a type directly); that type is canonical_dtype_id.
+--	typedef bufp_t xbuf;	(typedef buf_t *bufp_t; typedef struct buf buf_t;)
+--	xbuf: typedef_chain [bufp_t] [buf_t *], canonical_dtype_id struct buf *
+----------------------------------------
+DROP TABLE IF EXISTS "typedefs";
+----------------------------------------
+CREATE TABLE "typedefs" (
+	id			INTEGER PRIMARY KEY,
+	name			TEXT NOT NULL,
+	file_id			INTEGER NOT NULL REFERENCES files(id),
+	line			INTEGER NOT NULL,
+	col			INTEGER NOT NULL,
+	hash			BLOB NOT NULL,
+	-- derived_types ids
+	typedef_chain		BLOB NOT NULL,
+	canonical_dtype_id	INTEGER NOT NULL REFERENCES derived_types(id),
+
+	UNIQUE(file_id, line, col, hash)
+) STRICT;
+
+-- A record without a definition in the TU has no fields and a NULL sizeof
+----------------------------------------
+DROP TABLE IF EXISTS "records";
+----------------------------------------
+CREATE TABLE "records" (
+	id		INTEGER PRIMARY KEY,
+	-- empty when anonymous
+	tag		TEXT NOT NULL,
+	file_id		INTEGER NOT NULL REFERENCES files(id),
+	line		INTEGER NOT NULL,
+	col		INTEGER NOT NULL,
+	hash		BLOB NOT NULL,
+	-- bits:
+	--	0	is_union
+	--	1	is_anonymous	no tag
+	--	2	is_typedef	anonymous, named by a typedef (typedef struct { ... } name;)
+	--	3	is_cyclic	refers back to itself, directly or through other types
+	flags		INTEGER NOT NULL DEFAULT 0,
+	sizeof		INTEGER,
+
+	UNIQUE(file_id, line, col, hash)
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "fields";
+----------------------------------------
+CREATE TABLE "fields" (
+	record_id	INTEGER NOT NULL REFERENCES records(id),
+	-- from 0, in declaration order
+	field_idx	INTEGER NOT NULL,
+	-- empty for an anonymous struct or union member
+	identifier	TEXT NOT NULL,
+	-- record flags bits:
+	--	1	is_anonymous	an anonymous struct or union member
+	--	3	is_cyclic	its type leads back to the record
+	flags		INTEGER NOT NULL DEFAULT 0,
+	byte_offset	INTEGER,
+	bit_offset	INTEGER,
+	-- NULL when not a bit-field
+	bit_width	INTEGER,
+	dtype_id	INTEGER NOT NULL REFERENCES derived_types(id),
+
+	UNIQUE(record_id, field_idx)
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "enumerations";
+----------------------------------------
+CREATE TABLE "enumerations" (
+	id		INTEGER PRIMARY KEY,
+	-- empty when anonymous
+	tag		TEXT NOT NULL,
+	file_id		INTEGER NOT NULL REFERENCES files(id),
+	line		INTEGER NOT NULL,
+	col		INTEGER NOT NULL,
+	hash		BLOB NOT NULL,
+	-- only integer types
+	base_type_id	INTEGER NOT NULL REFERENCES root_types(id),
+
+	UNIQUE(file_id, line, col, hash)
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "enum_constants";
+----------------------------------------
+CREATE TABLE "enum_constants" (
+	id		INTEGER NOT NULL PRIMARY KEY,
+	enum_id		INTEGER NOT NULL REFERENCES enumerations(id),
+	identifier	TEXT NOT NULL,
+	value		INTEGER NOT NULL,
+
+	UNIQUE(enum_id, identifier)
+) STRICT;
 
 -- SYMBOLS ---------------------------------------------------------
 

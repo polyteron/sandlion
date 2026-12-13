@@ -2,10 +2,11 @@
 #include<sqlite3.h>
 #include<glib.h>
 #include<clang-c/Index.h>
+#include<stdint.h>			// [Claude] uint32_t type id lists
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sapling.sql
-#define SCHEMA_VERSION	"0.8.8"
+#define SCHEMA_VERSION	"0.9.0"
 
 // Node kinds, Redwood's e_tree_kind ids (db/sapling.sql)
 enum tree_kind {
@@ -245,6 +246,23 @@ struct sql_statements {
 	sqlite3_stmt	*macro_use_insert;
 	sqlite3_stmt	*macro_arg_insert;
 	sqlite3_stmt	*macro_uses_stored;
+	sqlite3_stmt	*type_dv_find;		// [Claude] 0.9.0 types
+	sqlite3_stmt	*type_dv_insert;
+	sqlite3_stmt	*dtype_find;
+	sqlite3_stmt	*dtype_insert;
+	sqlite3_stmt	*dtype_set_resolved;
+	sqlite3_stmt	*proto_find;
+	sqlite3_stmt	*proto_insert;
+	sqlite3_stmt	*proto_param_insert;
+	sqlite3_stmt	*record_find;
+	sqlite3_stmt	*record_insert;
+	sqlite3_stmt	*field_insert;
+	sqlite3_stmt	*typedef_find;
+	sqlite3_stmt	*typedef_insert;
+	sqlite3_stmt	*typedef_set;
+	sqlite3_stmt	*enum_find;
+	sqlite3_stmt	*enum_insert;
+	sqlite3_stmt	*enum_const_insert;
 };
 
 ////////////////////
@@ -275,6 +293,9 @@ struct collector {
 
 	// next trees.id, nested set ids run across the database
 	long			next_node_id;
+
+	// [Claude] type tables state, types.c
+	struct type_state	*types;
 };
 
 // files.c
@@ -306,6 +327,13 @@ enum symbol_kind	callee_kind(CXCursor);					// [Claude] exported for srg.c
 void		build_function_srg(struct collector *, struct function_data *);
 int		build_file_scope_srg(struct collector *, CXCursor);
 
+// types.c [Claude] 0.9.0
+void		types_init(struct collector *);
+void		types_tu_done(struct collector *, int);
+void		types_free(struct collector *);
+long		type_id(struct collector *, CXType);
+long		type_of_decl(struct collector *, CXCursor);
+
 // cfg.c
 void		build_function_cfg(struct function_data *);
 
@@ -332,3 +360,14 @@ long		sql_insert_macro(struct collector *, const char *, long, unsigned int, uns
 int		sql_insert_macro_tokens(struct collector *, long, const struct macro_token *, int);		// [Claude]
 long		sql_insert_macro_use(struct collector *, long, const struct extent *, const char **, int);	// [Claude]
 int		sql_macro_uses_stored(struct collector *, long);						// [Claude]
+// [Claude] 0.9.0 types
+long		sql_type_derivative(struct collector *, int, long long);
+long		sql_derived_type(struct collector *, int, long, int, const void *, int, long);
+long		sql_prototype(struct collector *, const uint32_t *, int, int);
+long		sql_find_named(struct collector *, int, long, unsigned int, unsigned int, const void *, int);
+long		sql_insert_record(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int, int, long long);
+int		sql_insert_field(struct collector *, long, int, const char *, int, long long, int, long);
+long		sql_insert_typedef(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int);
+int		sql_set_typedef(struct collector *, long, const void *, int, long);
+long		sql_insert_enum(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int, int);
+int		sql_insert_enum_constant(struct collector *, long, const char *, long long);

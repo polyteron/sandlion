@@ -135,6 +135,7 @@ static int collect_function(struct collector *coll, CXCursor cursor) {
 	};
 
 	get_cursor_extent(coll, cursor, &fd.ext);
+	type_of_decl(coll, cursor);		// [Claude] 0.9.0: the function type, stored for now, linked later
 
 	build_function_tree(coll, &fd);
 	build_function_cfg(&fd);
@@ -285,6 +286,7 @@ static int collect_tu(struct collector *coll, const char *dir, const char *sourc
 	}
 
 	sql_exec(coll->db, status ? "ROLLBACK;" : "COMMIT;");
+	types_tu_done(coll, status);		// [Claude] 0.9.0
 
 	clang_disposeTranslationUnit(coll->tu);
 	coll->tu = NULL;
@@ -330,6 +332,7 @@ int main(int argc,char **argv) {
 		.collected_files = g_hash_table_new(g_direct_hash, g_direct_equal),
 		.tu_id		= NONE
 	};
+	types_init(&coll);			// [Claude] 0.9.0
 
 	CXCompilationDatabase_Error	db_error;
 	CXCompilationDatabase		cdb = clang_CompilationDatabase_fromDirectory(build_dir, &db_error);
@@ -404,6 +407,7 @@ int main(int argc,char **argv) {
 	g_hash_table_destroy(coll.file_hashes);
 	g_hash_table_destroy(coll.symbol_ids);
 	g_hash_table_destroy(coll.collected_files);
+	types_free(&coll);			// [Claude] 0.9.0
 	g_free(coll.root);
 
 	return n_failed ? 1 : 0;

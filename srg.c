@@ -94,6 +94,8 @@ static long add_occurrence(struct collector *coll, struct function_data *fd, CXC
 	if(kind == SK_other)
 		return NONE;
 
+	type_of_decl(coll, decl);		// 0.9.0: its type, stored for now, linked later
+
 	CXString	cxusr = clang_getCursorUSR(decl);
 	const char	*usr = clang_getCString(cxusr);
 
