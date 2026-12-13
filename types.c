@@ -3,16 +3,21 @@
 // type_id() turns a clang type into a derived_types row, storing every type beneath it first: the
 // derivatives of its chain, and the record, typedef, enum or prototype its root names.
 // Records, typedefs and enums are keyed by location + content hash. The hash is computed before anything is
-// stored, over the clang types alone: the named types a definition refers to form a graph, and its strongly
-// connected components (Tarjan) are the cycles. Inside a component the members refer to each other by
-// location only; a type outside it contributes its location and hash, so a hash does not depend on the order
-// the types are reached in.
+// stored, over the clang types alone. A type held by value contributes its location and hash; under a pointer,
+// or in a function's return or parameters, a type contributes its kind and name only, so whether a TU sees it
+// complete does not change the type holding it. Nothing cycles by value, so the hash needs no cycle handling.
+// Cycles, through pointers, are found separately (Tarjan) for is_cyclic.
+// A record without a definition in the TU is incomplete; a defined record whose fields reach an incomplete
+// one is partial. Neither is upgraded later: record_completions relates them to complete records.
 //
 // type_id
 // ├── peel_type
 // │   ├── root_of_builtin
-// │   ├── named_for ── named_hash ── tarjan ── walk_named / walk_type
+// │   ├── named_for
 // │   ├── store_named
+// │   │   ├── named_hash ── walk_named / walk_type
+// │   │   ├── named_scc ── tarjan ── walk_named / walk_type
+// │   │   ├── record_partial ── walk_named / walk_type
 // │   │   ├── sql_find_named / sql_insert_record / sql_insert_typedef / sql_insert_enum
 // │   │   ├── store_fields ── type_id
 // │   │   ├── store_typedef ── peel_type, store_dtype, type_id
@@ -79,7 +84,9 @@ enum record_flag {
 	RF_union	= 1 << 0,
 	RF_anonymous	= 1 << 1,
 	RF_typedef	= 1 << 2,
-	RF_cyclic	= 1 << 3
+	RF_cyclic	= 1 << 3,
+	RF_incomplete	= 1 << 4,
+	RF_partial	= 1 << 5
 };
 
 #define MAX_LINKS	64
@@ -119,7 +126,9 @@ struct named {
 	int		index, low, on_stack;
 	int		scc;		// component number, 0 until the component is found
 	int		self_ref;	// refers to itself directly
+	int		hashing;	// its hash is being computed
 	int		hashed;
+	int		incomplete;	// a record without a definition in the TU
 	guint8		hash[20];
 
 	long		id;		// row id, NONE until stored
@@ -143,7 +152,8 @@ struct type_state {
 enum walk_mode {
 	WM_edges,	// Tarjan: visit them
 	WM_hash,	// feed the hash
-	WM_reaches	// set found when one is in component scc
+	WM_reaches,	// set found when one is in component scc
+	WM_partial	// set found when an incomplete record is reached without passing a complete one
 };
 
 struct walk {
@@ -154,6 +164,7 @@ struct walk {
 	GChecksum	*ck;
 	int		scc;
 	int		found;
+	int		under_ptr;	// below a pointer or inside a function type
 };
 
 static int	peel_type(struct collector *, CXType, struct dtype *);
@@ -344,6 +355,8 @@ static struct named * named_for(struct collector *coll, enum named_kind kind, CX
 	n->col	   = col;
 	n->index   = -1;
 	n->id	   = NONE;
+	if(kind == NK_record)
+		n->incomplete = clang_Type_getSizeOf(clang_getCursorType(decl)) < 0;
 	g_hash_table_insert(ts->named, key, n);
 	g_hash_table_insert(ts->by_decl, (gpointer) decl.data[0], n);
 	g_free(path);
@@ -378,6 +391,8 @@ static void hash_int(struct walk *w, long long v) {
 }
 
 static void tarjan(struct walk *, struct named *);
+static void named_hash(struct collector *, struct named *);
+static void walk_named(struct walk *, struct named *);
 
 /////////////////////////////////
 // A named type met in a walk
@@ -400,14 +415,38 @@ static void walk_ref(struct walk *w, struct named *n) {
 			break;
 
 		case WM_hash:
+			// under a pointer, or in a function's return or parameters, a type is taken by kind and
+			// name: whether this TU sees it complete does not change the type holding it. An untagged
+			// type is only ever defined in place, so its location stands for it
+			if(w->under_ptr) {
+				char *name = cx_take(clang_getCursorSpelling(n->decl));
+				hash_int(w, n->kind);
+				hash_str(w, untagged(n->decl) ? n->loc : name);
+				g_free(name);
+				break;
+			}
+			// by value it shapes the layout: location and content hash
 			hash_str(w, n->loc);
-			if(n->scc != w->scc)
+			if(!n->hashing) {
+				named_hash(w->coll, n);
 				g_checksum_update(w->ck, n->hash, sizeof(n->hash));
+			}
 			break;
 
 		case WM_reaches:
 			if(n->scc == w->scc)
 				w->found = 1;
+			break;
+
+		case WM_partial:
+			// an incomplete record is a gap; a complete one is its own row's business
+			if(n->kind == NK_record) {
+				if(n->incomplete)
+					w->found = 1;
+			}
+			else if(n->kind == NK_typedef) {
+				walk_named(w, n);
+			}
 			break;
 	}
 }
@@ -415,6 +454,8 @@ static void walk_ref(struct walk *w, struct named *n) {
 /////////////////////////////////
 // A type's structure: chain links, root, and the named types or prototype it refers to
 static void walk_type(struct walk *w, CXType t) {
+
+	int under_ptr = w->under_ptr;
 
 	for(int depth = 0; depth < 4 * MAX_LINKS; depth++) {
 		int quals = type_quals(t);
@@ -434,6 +475,7 @@ static void walk_type(struct walk *w, CXType t) {
 			case CXType_Pointer:
 				if(w->mode == WM_hash)
 					hash_str(w, "*");
+				w->under_ptr = 1;
 				t = clang_getPointeeType(t);
 				continue;
 			case CXType_ConstantArray:
@@ -457,6 +499,7 @@ static void walk_type(struct walk *w, CXType t) {
 			case CXType_Enum:
 			case CXType_Typedef:
 				walk_ref(w, named_of_type(w->coll, t));
+				w->under_ptr = under_ptr;
 				return;
 			case CXType_FunctionProto:
 			case CXType_FunctionNoProto: {
@@ -467,9 +510,12 @@ static void walk_type(struct walk *w, CXType t) {
 					hash_int(w, n);
 					hash_int(w, clang_isFunctionTypeVariadic(t));
 				}
+				// a function's return and parameters don't shape a layout
+				w->under_ptr = 1;
 				walk_type(w, clang_getResultType(t));
 				for(int i = 0; i < n; i++)
 					walk_type(w, clang_getArgType(t, i));
+				w->under_ptr = under_ptr;
 				return;
 			}
 			default: {
@@ -486,10 +532,12 @@ static void walk_type(struct walk *w, CXType t) {
 					hash_str(w, "root");
 					hash_int(w, root != RT_none ? root : -(long long) t.kind);
 				}
+				w->under_ptr = under_ptr;
 				return;
 			}
 		}
 	}
+	w->under_ptr = under_ptr;
 }
 
 /////////////////////////////////
@@ -562,7 +610,8 @@ static void walk_named(struct walk *w, struct named *n) {
 }
 
 /////////////////////////////////
-// Tarjan's strongly connected components over the named types; a component is hashed when it closes
+// Tarjan's strongly connected components over the named types, through pointers too: the cycles, for
+// is_cyclic. The hash doesn't need them: it doesn't follow pointers, and by value nothing can cycle
 static void tarjan(struct walk *w, struct named *n) {
 
 	struct type_state *ts = w->ts;
@@ -577,7 +626,7 @@ static void tarjan(struct walk *w, struct named *n) {
 	if(n->low != n->index)
 		return;
 
-	// n is the root of a component: pop it, then hash its members
+	// n is the root of a component: pop it
 	int		scc = ++ts->next_scc;
 	GPtrArray	*members = g_ptr_array_new();
 	struct named	*m;
@@ -589,20 +638,6 @@ static void tarjan(struct walk *w, struct named *n) {
 		g_ptr_array_add(members, m);
 	} while(m != n);
 
-	struct walk hw = { .mode = WM_hash, .ts = ts, .coll = w->coll, .scc = scc };
-
-	for(unsigned int i = 0; i < members->len; i++) {
-		m = g_ptr_array_index(members, i);
-		hw.ck  = g_checksum_new(G_CHECKSUM_SHA1);
-		hw.cur = m;
-		walk_named(&hw, m);
-
-		gsize len = sizeof(m->hash);
-		g_checksum_get_digest(hw.ck, m->hash, &len);
-		g_checksum_free(hw.ck);
-		m->hashed = 1;
-	}
-
 	// a component of more than one, or one that refers to itself, is a cycle
 	if(members->len > 1 || n->self_ref) {
 		for(unsigned int i = 0; i < members->len; i++)
@@ -613,13 +648,45 @@ static void tarjan(struct walk *w, struct named *n) {
 }
 
 /////////////////////////////////
+// A named type's content hash; the types it holds by value are hashed first
 static void named_hash(struct collector *coll, struct named *n) {
 
 	if(n->hashed)
 		return;
 
+	struct walk w = { .mode = WM_hash, .ts = coll->types, .coll = coll, .cur = n };
+
+	n->hashing = 1;
+	w.ck = g_checksum_new(G_CHECKSUM_SHA1);
+	walk_named(&w, n);
+
+	gsize len = sizeof(n->hash);
+	g_checksum_get_digest(w.ck, n->hash, &len);
+	g_checksum_free(w.ck);
+	n->hashing = 0;
+	n->hashed  = 1;
+}
+
+/////////////////////////////////
+// A named type's cycle component, for is_cyclic
+static void named_scc(struct collector *coll, struct named *n) {
+
+	if(n->index >= 0)
+		return;
+
 	struct walk w = { .mode = WM_edges, .ts = coll->types, .coll = coll };
 	tarjan(&w, n);
+}
+
+/////////////////////////////////
+// Does a complete record refer to an incomplete one, through its fields' pointers, arrays, typedefs and
+// function types; a complete record it refers to is not followed
+static int record_partial(struct collector *coll, struct named *n) {
+
+	struct walk w = { .mode = WM_partial, .ts = coll->types, .coll = coll, .cur = n };
+	walk_named(&w, n);
+
+	return w.found;
 }
 
 /////////////////////////////////
@@ -733,6 +800,8 @@ static long store_named(struct collector *coll, struct named *n) {
 	if(n->id != NONE)
 		return n->id;
 
+	named_scc(coll, n);
+
 	char			*name = cx_take(clang_getCursorSpelling(n->decl));
 	const char		*label = untagged(n->decl) ? "" : name;
 	struct field_ctx	fc = { .coll = coll, .rec = n };
@@ -744,7 +813,8 @@ static long store_named(struct collector *coll, struct named *n) {
 			int		flags = (clang_getCursorKind(n->decl) == CXCursor_UnionDecl ? RF_union : 0) |
 					(untagged(n->decl) ? RF_anonymous : 0) |
 					(typedef_named(n->decl) ? RF_typedef : 0) |
-					(n->self_ref ? RF_cyclic : 0);
+					(n->self_ref ? RF_cyclic : 0) |
+					(size < 0 ? RF_incomplete : (record_partial(coll, n) ? RF_partial : 0));
 
 			n->id = sql_insert_record(coll, label, n->file_id, n->line, n->col, n->hash, sizeof(n->hash), flags, size);
 			if(n->id != NONE && size >= 0)

@@ -12,6 +12,9 @@
 #	BUILD_DIR=/path/to/build		directory holding compile_commands.json
 #	ROOT=/path/to/source			project root, files under it are native (default BUILD_DIR)
 #	TUS="src/a.c src/b.c"			optional: collect only these TUs (sapling -t)
+#	SPEC=/path/to/barebear.json		optional, with TARGET: collect only one build target's TUs
+#	TARGET=build/systemd-clonesetup		the target as the spec names it (build_targets key); its objects and the
+#						members of the static libraries it links (test/target_sources.jq)
 
 PARAMS=./types_test.params
 DB=./types_test.db
@@ -35,6 +38,16 @@ ROOT=${ROOT:-$BUILD_DIR}
 # build
 echo "== building $SAPLING_DIR with $LLVM_CONFIG"
 make -C "$SAPLING_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
+
+# a build target's sources, from the barebear spec
+if [ -n "$TARGET" ]; then
+	TUS=$(jq -r --arg t "$TARGET" -f "$SAPLING_DIR/test/target_sources.jq" "$SPEC" | sort -u)
+	if [ -z "$TUS" ]; then
+		echo "$SPEC: no sources for target $TARGET" >&2
+		exit 1
+	fi
+	echo "== target $TARGET: $(echo "$TUS" | wc -l) TUs"
+fi
 
 # collect
 TARGS=()
@@ -94,7 +107,7 @@ q "SELECT 'record' AS kind, tag AS name, file_id, line, col, COUNT(*) AS variant
 echo
 echo "== record flags"
 q "SELECT SUM(flags & 1 != 0) AS unions, SUM(flags & 2 != 0) AS anonymous, SUM(flags & 4 != 0) AS typedef_named,
-          SUM(flags & 8 != 0) AS cyclic, SUM(sizeof IS NULL) AS incomplete
+          SUM(flags & 8 != 0) AS cyclic, SUM(flags & 16 != 0) AS incomplete, SUM(flags & 32 != 0) AS partial
    FROM records;"
 echo
 echo "== typedefs with a chain (first 10)"

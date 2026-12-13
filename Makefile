@@ -11,7 +11,7 @@ CXX		?= c++
 LLVM_LIBDIR	:= $(shell $(LLVM_CONFIG) --libdir)
 
 CFLAGS		+= -std=gnu11 -Wall -O2 -g -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3) -I$(shell $(LLVM_CONFIG) --includedir)
-CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -g -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3)
+CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3)
 LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang -lclang-cpp $(shell $(LLVM_CONFIG) --libs)
 

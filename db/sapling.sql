@@ -181,9 +181,11 @@ CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
 -- them. Types have no scope and are never cleaned up.
 -- A record, typedef or enum is keyed by its declaration's expansion location plus a SHA1 of its content, so
 -- the same location compiled differently (macros, flags) is a separate row. The content hash covers the name,
--- and for a record each field's name, offsets, bit width and type; a type that names a record, typedef or enum
--- contributes that type's location and hash. Inside a cycle (struct node { struct node *next; }, or records
--- pointing at each other) the types of the cycle contribute their location only.
+-- and for a record each field's name, offsets, bit width and type. A record, typedef or enum held by value
+-- contributes its location and hash; under a pointer, or in a function's return or parameters, it contributes
+-- its kind and name only, so a TU that sees it incomplete stores the same row as one that sees it complete.
+-- Incomplete and partial records (records.flags) are never upgraded; record_completions relates them to
+-- complete records.
 -- Chains and lists are blobs of uint32 ids, host byte order.
 
 ----------------------------------------
@@ -342,11 +344,25 @@ CREATE TABLE "records" (
 	--	1	is_anonymous	no tag
 	--	2	is_typedef	anonymous, named by a typedef (typedef struct { ... } name;)
 	--	3	is_cyclic	refers back to itself, directly or through other types
+	--	4	is_incomplete	no definition in the TU that stored it (no fields, sizeof NULL)
+	--	5	is_partial	defined, but a field reaches an incomplete record (through pointers, arrays,
+	--				typedefs or function types, without passing a complete record)
 	flags		INTEGER NOT NULL DEFAULT 0,
 	sizeof		INTEGER,
 
 	UNIQUE(file_id, line, col, hash)
 ) STRICT;
+
+-- An incomplete or partial record and a complete record taken to be the same type. Filled by a later pass
+-- that sees across TUs (by tag and association); the complete side may be synthesized from partial ones
+----------------------------------------
+DROP TABLE IF EXISTS "record_completions";
+----------------------------------------
+CREATE TABLE "record_completions" (
+	partial_id	INTEGER NOT NULL REFERENCES records(id),
+	complete_id	INTEGER NOT NULL REFERENCES records(id),
+	PRIMARY KEY (partial_id, complete_id)
+) WITHOUT ROWID, STRICT;
 
 ----------------------------------------
 DROP TABLE IF EXISTS "fields";
