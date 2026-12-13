@@ -4,7 +4,7 @@
 # [Claude] macros.cpp reads clang's C++ objects, so it builds with that clang's C++ flags and links
 # libclang-cpp; the binary carries that clang's library directory as its rpath
 
-LLVM_CONFIG	?= llvm-config
+LLVM_CONFIG	?= /usr/lib/llvm-23/bin/llvm-config
 CC		?= cc
 CXX		?= c++
 

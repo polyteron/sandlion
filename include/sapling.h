@@ -263,6 +263,7 @@ struct sql_statements {
 	sqlite3_stmt	*enum_find;
 	sqlite3_stmt	*enum_insert;
 	sqlite3_stmt	*enum_const_insert;
+	sqlite3_stmt	*tu_type_insert;
 };
 
 ////////////////////
@@ -371,3 +372,4 @@ long		sql_insert_typedef(struct collector *, const char *, long, unsigned int, u
 int		sql_set_typedef(struct collector *, long, const void *, int, long);
 long		sql_insert_enum(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int, int);
 int		sql_insert_enum_constant(struct collector *, long, const char *, long long);
+int		sql_insert_tu_type(struct collector *, int, long);

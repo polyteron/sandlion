@@ -181,9 +181,11 @@ CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
 -- them. Types have no scope and are never cleaned up.
 -- A record, typedef or enum is keyed by its declaration's expansion location plus a SHA1 of its content, so
 -- the same location compiled differently (macros, flags) is a separate row. The content hash covers the name,
--- and for a record each field's name, offsets, bit width and type. A record, typedef or enum held by value
--- contributes its location and hash; under a pointer, or in a function's return or parameters, it contributes
--- its kind and name only, so a TU that sees it incomplete stores the same row as one that sees it complete.
+-- and for a record each field's name, offsets, bit width and type. A record, typedef or enum it refers to
+-- contributes its kind and name, never its location; held by value it also contributes its content hash. Under
+-- a pointer, in a function's return or parameters, or as a typedef's target it contributes only kind and name,
+-- so a TU that sees it incomplete stores the same row as one that sees it complete. tu_types records which
+-- rows each TU saw.
 -- Incomplete and partial records (records.flags) are never upgraded; record_completions relates them to
 -- complete records.
 -- Chains and lists are blobs of uint32 ids, host byte order.
@@ -352,6 +354,22 @@ CREATE TABLE "records" (
 
 	UNIQUE(file_id, line, col, hash)
 ) STRICT;
+
+-- The records, typedefs and enums each TU saw. Types are keyed by content, not by where they are written, so
+-- equivalent types written in several places (glibc's pid_t in sys/types.h, unistd.h, ...) share a hash, and a
+-- shared row (struct ucred) refers to the one its storing TU saw. A TU that did not see that row used the row
+-- of the same name and hash it did see, listed here.
+----------------------------------------
+DROP TABLE IF EXISTS "tu_types";
+----------------------------------------
+CREATE TABLE "tu_types" (
+	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
+	-- root_types id: 22 typedef, 23 struct, 24 union, 25 enum
+	kind		INTEGER NOT NULL,
+	-- typedefs, records or enumerations id by kind
+	type_id		INTEGER NOT NULL,
+	PRIMARY KEY (tu_id, kind, type_id)
+) WITHOUT ROWID, STRICT;
 
 -- An incomplete or partial record and a complete record taken to be the same type. Filled by a later pass
 -- that sees across TUs (by tag and association); the complete side may be synthesized from partial ones

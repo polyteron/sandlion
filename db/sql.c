@@ -249,6 +249,8 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 		"INSERT INTO \"enumerations\" (tag, file_id, line, col, hash, base_type_id) VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->enum_const_insert,
 		"INSERT INTO \"enum_constants\" (enum_id, identifier, value) VALUES (?,?,?);");
+	result |= prepare(db, &sql->tu_type_insert,
+		"INSERT OR IGNORE INTO \"tu_types\" (tu_id, kind, type_id) VALUES (?,?,?);");
 
 	return result;
 }
@@ -366,6 +368,11 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 
 	text = g_strdup_printf("DELETE FROM \"tu_functions\" WHERE tu_id = %ld;", tu_id);
 	result = sql_exec(db, text);
+	g_free(text);
+
+	// [Claude] 0.9.0: the types it saw; the type rows stay
+	text = g_strdup_printf("DELETE FROM \"tu_types\" WHERE tu_id = %ld;", tu_id);
+	result |= sql_exec(db, text);
 	g_free(text);
 
 	result |= prepare(db, &kept,
@@ -1170,4 +1177,17 @@ int sql_insert_enum_constant(struct collector *coll, long enum_id, const char *n
 	sqlite3_bind_int64(stmt, 3, value);
 
 	return step_done(coll->db, stmt, "an enum constant");
+}
+
+/////////////////////////////////
+// The current TU saw this record, typedef or enum row; kind is its root_types id
+int sql_insert_tu_type(struct collector *coll, int kind, long type_id) {
+
+	sqlite3_stmt *stmt = coll->sql.tu_type_insert;
+
+	sqlite3_bind_int64(stmt, 1, coll->tu_id);
+	sqlite3_bind_int(stmt,   2, kind);
+	sqlite3_bind_int64(stmt, 3, type_id);
+
+	return step_done(coll->db, stmt, "a TU's type");
 }

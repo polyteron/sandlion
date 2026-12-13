@@ -97,12 +97,16 @@ q "SELECT r.tag, f.identifier, fl.name AS file, r.line
    WHERE f.dtype_id = 0 LIMIT 20;"
 echo
 echo "== records, typedefs, enums with more than one variant at one location (first 20)"
-q "SELECT 'record' AS kind, tag AS name, file_id, line, col, COUNT(*) AS variants FROM records
-   GROUP BY file_id, line, col HAVING COUNT(*) > 1
+echo "   (records grouped by tag and field names: untagged structs one macro expansion makes share a location)"
+q "SELECT 'record' AS kind, tag AS name, file_id, line, col, COUNT(*) AS variants FROM
+     (SELECT r.*, (SELECT group_concat(identifier, ',') FROM
+                    (SELECT identifier FROM fields f WHERE f.record_id = r.id ORDER BY field_idx)) AS sig
+      FROM records r)
+   GROUP BY file_id, line, col, tag, sig HAVING COUNT(*) > 1
    UNION ALL SELECT 'typedef', name, file_id, line, col, COUNT(*) FROM typedefs
-   GROUP BY file_id, line, col HAVING COUNT(*) > 1
+   GROUP BY file_id, line, col, name HAVING COUNT(*) > 1
    UNION ALL SELECT 'enum', tag, file_id, line, col, COUNT(*) FROM enumerations
-   GROUP BY file_id, line, col HAVING COUNT(*) > 1
+   GROUP BY file_id, line, col, tag HAVING COUNT(*) > 1
    ORDER BY variants DESC LIMIT 20;"
 echo
 echo "== record flags"

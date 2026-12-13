@@ -3,9 +3,11 @@
 // type_id() turns a clang type into a derived_types row, storing every type beneath it first: the
 // derivatives of its chain, and the record, typedef, enum or prototype its root names.
 // Records, typedefs and enums are keyed by location + content hash. The hash is computed before anything is
-// stored, over the clang types alone. A type held by value contributes its location and hash; under a pointer,
-// or in a function's return or parameters, a type contributes its kind and name only, so whether a TU sees it
-// complete does not change the type holding it. Nothing cycles by value, so the hash needs no cycle handling.
+// stored, over the clang types alone. A type it refers to contributes its kind and name, never its location
+// (glibc writes pid_t in several headers); held by value it also contributes its content hash. Under a pointer,
+// in a function's return or parameters, or as a typedef's target, kind and name are all, so whether a TU sees
+// it complete does not change the type holding it. Nothing cycles by value: the hash needs no cycle handling.
+// A shared row refers to the equivalent types its storing TU saw; tu_types records which rows each TU saw.
 // Cycles, through pointers, are found separately (Tarjan) for is_cyclic.
 // A record without a definition in the TU is incomplete; a defined record whose fields reach an incomplete
 // one is partial. Neither is upgraded later: record_completions relates them to complete records.
@@ -19,6 +21,7 @@
 // │   │   ├── named_scc ── tarjan ── walk_named / walk_type
 // │   │   ├── record_partial ── walk_named / walk_type
 // │   │   ├── sql_find_named / sql_insert_record / sql_insert_typedef / sql_insert_enum
+// │   │   ├── tu_saw ── sql_insert_tu_type
 // │   │   ├── store_fields ── type_id
 // │   │   ├── store_typedef ── peel_type, store_dtype, type_id
 // │   │   └── store_constants
@@ -336,7 +339,16 @@ static struct named * named_for(struct collector *coll, enum named_kind kind, CX
 	char *name = file ? NULL : cx_take(clang_getCursorSpelling(decl));
 	char *path = file ? cxfile_path(file) : g_strdup_printf("<built-in>%s", name);
 	g_free(name);
-	char *key  = g_strdup_printf("%c %s:%u:%u", kind, path, line, col);
+	// declarations made by one macro expansion share its expansion location (glibc's __SOCKADDR_ALLTYPES declares
+	// struct sockaddr_at, sockaddr_ax25, ... in one): the spelling location and tag keep them apart
+	CXFile		sfile = NULL;
+	unsigned int	soffset = 0;
+
+	clang_getSpellingLocation(clang_getCursorLocation(decl), &sfile, NULL, NULL, &soffset);
+
+	char *tag  = untagged(decl) ? g_strdup("") : cx_take(clang_getCursorSpelling(decl));
+	char *key  = g_strdup_printf("%c %s:%u:%u %p:%u %s", kind, path, line, col, sfile, soffset, tag);
+	g_free(tag);
 
 	n = g_hash_table_lookup(ts->named, key);
 	if(n) {
@@ -415,18 +427,20 @@ static void walk_ref(struct walk *w, struct named *n) {
 			break;
 
 		case WM_hash:
-			// under a pointer, or in a function's return or parameters, a type is taken by kind and
-			// name: whether this TU sees it complete does not change the type holding it. An untagged
-			// type is only ever defined in place, so its location stands for it
-			if(w->under_ptr) {
+			// A type is taken by kind and name, never by where it is written: the same typedef written in
+			// several headers (glibc's pid_t) is one type. An untagged type is only ever defined in place, so
+			// its location names it
+			{
 				char *name = cx_take(clang_getCursorSpelling(n->decl));
 				hash_int(w, n->kind);
 				hash_str(w, untagged(n->decl) ? n->loc : name);
 				g_free(name);
-				break;
 			}
-			// by value it shapes the layout: location and content hash
-			hash_str(w, n->loc);
+			// under a pointer, in a function's return or parameters, or as a typedef's target, that is all:
+			// whether this TU sees it complete does not change the type holding it. By value, or untagged,
+			// its content hash follows
+			if(w->under_ptr && !untagged(n->decl))
+				break;
 			if(!n->hashing) {
 				named_hash(w->coll, n);
 				g_checksum_update(w->ck, n->hash, sizeof(n->hash));
@@ -541,12 +555,25 @@ static void walk_type(struct walk *w, CXType t) {
 }
 
 /////////////////////////////////
+// An anonymous struct or union member; clang spells it with the path its TU included the header by
+// ("union s::(anonymous at sub/../h.h:1:19)"), so its name is taken as empty
+static int anonymous_member(CXCursor field) {
+
+	CXType t = clang_getCursorType(field);
+
+	if(t.kind == CXType_Elaborated)
+		t = clang_Type_getNamedType(t);
+
+	return t.kind == CXType_Record && clang_Cursor_isAnonymousRecordDecl(type_decl(t));
+}
+
+/////////////////////////////////
 static enum CXVisitorResult walk_field(CXCursor field, CXClientData data) {
 
 	struct walk *w = data;
 
 	if(w->mode == WM_hash) {
-		char *name = cx_take(clang_getCursorSpelling(field));
+		char *name = anonymous_member(field) ? g_strdup("") : cx_take(clang_getCursorSpelling(field));
 		hash_str(w, name);
 		g_free(name);
 		hash_int(w, clang_Cursor_getOffsetOfField(field));
@@ -598,8 +625,16 @@ static void walk_named(struct walk *w, struct named *n) {
 			break;
 		}
 		case NK_typedef:
+			// a typedef names its target, it does not hold it: for the hash, the target is taken by name
+		{
+			int under_ptr = w->under_ptr;
+
+			if(w->mode == WM_hash)
+				w->under_ptr = 1;
 			walk_type(w, clang_getTypedefDeclUnderlyingType(n->decl));
+			w->under_ptr = under_ptr;
 			break;
+		}
 		case NK_enum:
 			if(w->mode == WM_hash) {
 				walk_type(w, clang_getEnumDeclIntegerType(n->decl));
@@ -710,14 +745,10 @@ struct field_ctx {
 static enum CXVisitorResult store_field(CXCursor field, CXClientData data) {
 
 	struct field_ctx	*fc = data;
-	CXType			t = clang_getCursorType(field);
 	long long		offset = clang_Cursor_getOffsetOfField(field);
 	int			flags = 0;
 
-	// an anonymous struct or union member
-	if(t.kind == CXType_Elaborated)
-		t = clang_Type_getNamedType(t);
-	if(t.kind == CXType_Record && clang_Cursor_isAnonymousRecordDecl(type_decl(t)))
+	if(anonymous_member(field))
 		flags |= RF_anonymous;
 	if(fc->rec->self_ref && type_reaches(fc->coll, clang_getCursorType(field), fc->rec->scc))
 		flags |= RF_cyclic;
@@ -788,6 +819,23 @@ static void store_typedef(struct collector *coll, struct named *n) {
 }
 
 /////////////////////////////////
+// The TU saw this row: a shared row may hold another TU's choice among equivalent types (same name and
+// hash, written elsewhere), and tu_types says which one this TU used. Returns the row id
+static long tu_saw(struct collector *coll, struct named *n) {
+
+	if(n->id == NONE)
+		return NONE;
+
+	int root = n->kind == NK_typedef ? RT_typedef :
+		   n->kind == NK_enum    ? RT_enum :
+		   clang_getCursorKind(n->decl) == CXCursor_UnionDecl ? RT_union : RT_struct;
+
+	sql_insert_tu_type(coll, root, n->id);
+
+	return n->id;
+}
+
+/////////////////////////////////
 // A named type's row, and its content when the row is new; returns its id
 static long store_named(struct collector *coll, struct named *n) {
 
@@ -798,7 +846,7 @@ static long store_named(struct collector *coll, struct named *n) {
 
 	n->id = sql_find_named(coll, n->kind, n->file_id, n->line, n->col, n->hash, sizeof(n->hash));
 	if(n->id != NONE)
-		return n->id;
+		return tu_saw(coll, n);
 
 	named_scc(coll, n);
 
@@ -838,7 +886,7 @@ static long store_named(struct collector *coll, struct named *n) {
 	}
 	g_free(name);
 
-	return n->id;
+	return tu_saw(coll, n);
 }
 
 /////////////////////////////////
