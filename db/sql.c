@@ -171,7 +171,7 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->tu_find,
 		"SELECT id, args_hash FROM \"translation_units\" WHERE file_id = ?;");
 	result |= prepare(db, &sql->tu_insert,
-		"INSERT INTO \"translation_units\" (file_id, args_hash, translation_group_id) VALUES (?,?,?);");	// [Claude] 0.9.0 TG
+		"INSERT INTO \"translation_units\" (file_id, args_hash, translation_group_id, archive_id) VALUES (?,?,?,?);");	// [Claude] 0.9.0 TG
 	result |= prepare(db, &sql->tu_files_find,
 		"SELECT f.id, f.name, f.hash, f.version, t.version FROM \"tu_files\" t JOIN \"files\" f ON f.id = t.file_id "
 		"WHERE t.tu_id = ?;");
@@ -536,6 +536,8 @@ static int sql_drop_unused_macros(sqlite3 *db) {
 	return result;
 }
 
+static void bind_id(sqlite3_stmt *, int, long, long);		// [Claude] 0.9.0 step 8 defined below
+
 /////////////////////////////////
 long sql_insert_tu(struct collector *coll, long file_id, GBytes *args_hash) {
 
@@ -551,6 +553,7 @@ long sql_insert_tu(struct collector *coll, long file_id, GBytes *args_hash) {
 		sqlite3_bind_int64(sql->tu_insert, 3, coll->tg_id);
 	else
 		sqlite3_bind_null(sql->tu_insert, 3);
+	bind_id(sql->tu_insert, 4, 0, coll->tu_archive_id);		// [Claude] 0.9.0 step 8 NONE: the TG's own
 	if(sqlite3_step(sql->tu_insert) == SQLITE_DONE)
 		id = sqlite3_last_insert_rowid(coll->db);
 	else

@@ -69,6 +69,9 @@ CREATE TABLE "translation_units" (
 	file_id			INTEGER NOT NULL REFERENCES files(id),
 	-- [Claude] 0.9.0 the database's TG; NULL without -s/-g
 	translation_group_id	INTEGER REFERENCES translation_groups(id),
+	-- [Claude] 0.9.0 step 8 an archive member: the archive (the TG's L line, its translation_groups row) it came
+	-- from; an archive dissolves into the TG that links it, as ld copies its members. NULL: the TG's own object
+	archive_id		INTEGER REFERENCES translation_groups(id),
 	-- hash of the compile directory and arguments; a TU is stale when it changes
 	args_hash		BLOB,
 

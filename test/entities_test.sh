@@ -65,10 +65,17 @@ q() {
 {
 echo "== sapling exit status $STATUS, $((END - START)) s, $(wc -l < "$LOG") lines on stderr"
 echo
-echo "== TG and TUs (expect $N_OBJECTS TUs)"
+echo "== TG and TUs (expect $N_OBJECTS of its own, plus the members of the archives it links)"
 q "SELECT g.id, g.e_tg_type, g.so_name, g.v_filepath,
-          (SELECT COUNT(*) FROM translation_units u WHERE u.translation_group_id = g.id) AS tus
+          (SELECT COUNT(*) FROM translation_units u WHERE u.translation_group_id = g.id) AS tus,
+          (SELECT COUNT(*) FROM translation_units u WHERE u.translation_group_id = g.id AND u.archive_id IS NOT NULL) AS from_archives
    FROM translation_groups g WHERE g.v_filepath = (SELECT value FROM meta WHERE key = 'translation_group');"
+echo
+# [Claude] 0.9.0 step 8 archives the TG links, dissolved into it
+echo "== archives linked (L lines) and the TUs each brought in"
+q "SELECT s.seq, a.v_filepath AS archive, s.whole_archive,
+          (SELECT COUNT(*) FROM translation_units u WHERE u.archive_id = a.id) AS tus
+     FROM tg_static s JOIN translation_groups a ON a.id = s.archive_id ORDER BY s.seq;"
 echo
 echo "== scopes by type (expect 1 module, one tu per TU, one function per function; blocks only where variables bind)"
 q "SELECT t.label AS scope_type, COUNT(s.id) AS n FROM scope_types t LEFT JOIN scopes s ON s.e_scope_type = t.id

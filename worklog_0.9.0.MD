@@ -92,8 +92,21 @@ lseek64 under one stub). Withdrawn.
       nothing dangling. Several definitions: unbound and reported (weak/
       alias not tokenized). Archive TGs link within themselves; which
       members a consumer pulls is step 8.                            [DONE]
-  7.2 exports and still-unresolved symbols ascend to dynamic scope
+  7.2 exports and still-unresolved symbols ascend to dynamic scope: after
+      archives (8.1) and version scripts (OPEN), which decide what is still
+      unresolved and what is exported.
 8 cross-DB linking
+  8.1 archives dissolve: a static library is a list of objects (libtool
+      extracts and re-absorbs them for the same reason). An L line naming a
+      T of the list brings that archive's O lines, recursively, into the
+      linking TG's own objects, collected into its DB;
+      translation_units.archive_id records the archive (its L line's
+      translation_groups row), NULL for the TG's own. No cross-DB binding
+      for archives. Cost: an archive is parsed again for every TG that
+      links it.                                                      [DONE]
+  8.2 pulled members only: without --whole-archive ld copies only the
+      members that resolve an undefined symbol, transitively; the others
+      are deleted after collection (sql_delete_tu)
 Trees come before linking: static link then covers every reference in the
 trees in one pass. Version labels for 6-8: open.
 

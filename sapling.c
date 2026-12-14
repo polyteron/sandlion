@@ -679,7 +679,8 @@ int main(int argc,char **argv) {
 		.pending_refs	 = g_array_new(FALSE, FALSE, sizeof(struct pending_ref)),
 		.collected_files = g_hash_table_new(g_direct_hash, g_direct_equal),
 		.tu_id		= NONE,
-		.tg_id		= NONE		// [Claude] 0.9.0
+		.tg_id		= NONE,		// [Claude] 0.9.0
+		.tu_archive_id	= NONE		// [Claude] 0.9.0 step 8
 	};
 	types_init(&coll);			// [Claude] 0.9.0
 
@@ -723,7 +724,7 @@ int main(int argc,char **argv) {
 		// A file compiled more than once: the first entry wins
 		// [Claude] 0.9.0 with -g, only the entries that build the TG's objects
 		if((g_hash_table_size(wanted) && !g_hash_table_contains(wanted, source)) || g_hash_table_contains(done, source)
-		   || (coll.tg && !tg_wanted(coll.tg, command, dir, source))) {
+		   || (coll.tg && !tg_wanted(coll.tg, command, dir, source, &coll.tu_archive_id))) {
 			g_free(dir);
 			g_free(file);
 			g_free(source);

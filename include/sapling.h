@@ -348,6 +348,10 @@ struct tg_spec {
 	GPtrArray	*needed;	// struct tg_link, the N lines in link order
 	GHashTable	*so_names;	// target output -> soname, every so of the list that has one
 	GHashTable	*targets;	// every T line's output: the TGs of the build (types.db)
+	// [Claude] 0.9.0 step 8 an archive the TG links (L) dissolves into it, as ld copies its members: its objects
+	// are the TG's own, each remembering the archive (its L line's) it came from
+	GHashTable	*member_of;	// resolved object path or source path -> archive path, for archive members
+	GHashTable	*archive_ids;	// archive path -> its translation_groups id (tg_store)
 };
 
 ////////////////////
@@ -421,12 +425,13 @@ struct collector {
 	// [Claude] 0.9.0 the TG collected (-s/-g) and its translation_groups id; NULL and NONE without
 	struct tg_spec		*tg;
 	long			tg_id;
+	long			tu_archive_id;	// [Claude] 0.9.0 step 8 the archive the TU being collected came from, NONE
 };
 
 // tgs.c [Claude] 0.9.0
 struct tg_spec *	tg_read(const char *, const char *);
 void		tg_free(struct tg_spec *);
-int		tg_wanted(struct tg_spec *, CXCompileCommand, const char *, const char *);
+int		tg_wanted(struct tg_spec *, CXCompileCommand, const char *, const char *, long *);	// [Claude] 8 archive
 long		tg_store(struct collector *);
 
 // files.c
