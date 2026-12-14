@@ -163,9 +163,21 @@ q "SELECT st.label AS scope_type, t.label AS type, v.label AS visibility, COUNT(
    JOIN e_sym_type t ON t.id = s.e_type_id JOIN e_sym_visibility v ON v.id = s.e_visibility_id
    GROUP BY 1, 2, 3 ORDER BY sc.e_scope_type, s.e_type_id;"
 echo
-echo "== undefined symbols the TG's own TUs define (bound at static link)"
-q "SELECT COUNT(*) AS n FROM symbols u JOIN scopes su ON su.id = u.scope_id AND su.e_scope_type = 2
-   WHERE EXISTS (SELECT 1 FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3 WHERE d.name = u.name);"
+# [Claude] 0.9.0 step 7
+echo "== static link: undefined symbols the TG's own TUs define, bound (one definition) and left unbound (several)"
+q "SELECT COUNT(*) AS defined_in_tg, SUM(u.p_entity_id IS NOT NULL) AS bound,
+          SUM((SELECT COUNT(*) FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3
+               WHERE d.name = u.name AND d.version = u.version) > 1) AS multiply_defined
+     FROM symbols u JOIN scopes su ON su.id = u.scope_id AND su.e_scope_type = 2
+    WHERE EXISTS (SELECT 1 FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3 WHERE d.name = u.name);"
+echo
+echo "== link names defined by more than one TU (first 10)"
+q "SELECT d.name, COUNT(*) AS definitions FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3
+    GROUP BY d.name, d.version HAVING COUNT(*) > 1 ORDER BY definitions DESC, d.name LIMIT 10;"
+echo
+echo "== references linked (op_a the definition, op_b the stub)"
+q "SELECT k.label AS kind, COUNT(*) AS linked FROM trees t JOIN e_tree_kind k ON k.id = t.e_node_kind
+    WHERE t.e_node_kind IN (0x28, 0x2A) AND t.op_b IS NOT NULL GROUP BY t.e_node_kind;"
 echo
 echo "== stubs (functions and variables with no authority and no body)"
 q "SELECT 'function' AS kind, COUNT(*) AS n FROM functions WHERE tree_id IS NULL AND flags & 4 = 0
@@ -215,11 +227,11 @@ q "SELECT 'function without its tree' AS check_, COUNT(*) AS n FROM functions f
    UNION ALL SELECT 'entity tree referencing a TU function', COUNT(*) FROM functions e
      JOIN trees r ON r.id = e.tree_id JOIN trees t ON t.id BETWEEN e.tree_id AND r.bound_right
      JOIN functions f ON f.id = t.op_a
-    WHERE e.scope_id IS NULL AND e.tree_id IS NOT NULL AND t.e_node_kind = 0x2A AND f.tu_id IS NOT NULL
+    WHERE e.scope_id IS NULL AND e.tree_id IS NOT NULL AND t.e_node_kind = 0x2A AND f.tu_id IS NOT NULL AND t.op_b IS NULL
    UNION ALL SELECT 'entity tree referencing a TU variable', COUNT(*) FROM functions e
      JOIN trees r ON r.id = e.tree_id JOIN trees t ON t.id BETWEEN e.tree_id AND r.bound_right
      JOIN variables v ON v.id = t.op_a JOIN scopes s ON s.id = v.scope_id
-    WHERE e.scope_id IS NULL AND e.tree_id IS NOT NULL AND t.e_node_kind = 0x28 AND s.e_scope_type = 3
+    WHERE e.scope_id IS NULL AND e.tree_id IS NOT NULL AND t.e_node_kind = 0x28 AND s.e_scope_type = 3 AND t.op_b IS NULL
    UNION ALL SELECT 'function without a declaration', COUNT(*) FROM functions WHERE declaration_id IS NULL AND flags & 4 = 0
    UNION ALL SELECT 'function without a function scope', COUNT(*) FROM functions f
      WHERE f.tree_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM scopes s WHERE s.e_scope_type = 4 AND s.bind_id = f.id)
@@ -242,10 +254,25 @@ q "SELECT 'function without its tree' AS check_, COUNT(*) AS n FROM functions f
    UNION ALL SELECT 'stub declaration not pointing back', COUNT(*) FROM functions f JOIN declarations d ON d.id = f.declaration_id
      WHERE f.tree_id IS NULL AND f.flags & 4 = 0 AND d.definition_id IS NOT f.id
    UNION ALL SELECT 'stub symbol not undefined in module scope', COUNT(*) FROM functions f JOIN symbols s ON s.id = f.symbol_id
-     JOIN scopes sc ON sc.id = s.scope_id WHERE f.tree_id IS NULL AND f.flags & 4 = 0 AND (sc.e_scope_type != 2 OR s.p_entity_id IS NOT NULL)
+     JOIN scopes sc ON sc.id = s.scope_id WHERE f.tree_id IS NULL AND f.flags & 4 = 0 AND sc.e_scope_type != 2
    UNION ALL SELECT 'defined symbol not bound back', COUNT(*) FROM symbols s JOIN scopes sc ON sc.id = s.scope_id
      WHERE sc.e_scope_type = 3 AND NOT EXISTS (SELECT 1 FROM functions f WHERE f.id = s.p_entity_id AND f.symbol_id = s.id)
      AND NOT EXISTS (SELECT 1 FROM variables v WHERE v.id = s.p_entity_id AND v.symbol_id = s.id)
+   UNION ALL SELECT 'linked reference not through a stub', COUNT(*) FROM trees t
+     WHERE t.e_node_kind = 0x2A AND t.op_b IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM functions f WHERE f.id = t.op_b AND f.tree_id IS NULL AND f.flags & 4 = 0)
+   UNION ALL SELECT 'linked reference not to its stub symbol''s definition', COUNT(*) FROM trees t
+     JOIN functions f ON f.id = t.op_b JOIN symbols s ON s.id = f.symbol_id
+    WHERE t.e_node_kind = 0x2A AND t.op_b IS NOT NULL AND s.p_entity_id IS NOT t.op_a
+   UNION ALL SELECT 'reference on a bound stub left unlinked', COUNT(*) FROM trees t
+     JOIN functions f ON f.id = t.op_a JOIN symbols s ON s.id = f.symbol_id
+    WHERE t.e_node_kind = 0x2A AND f.tree_id IS NULL AND f.flags & 4 = 0 AND s.p_entity_id IS NOT NULL
+   UNION ALL SELECT 'undefined symbol with one definition left unbound', COUNT(*) FROM symbols u
+     JOIN scopes su ON su.id = u.scope_id AND su.e_scope_type = 2
+    WHERE u.p_entity_id IS NULL AND (SELECT COUNT(*) FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3
+            WHERE d.name = u.name AND d.version = u.version AND d.e_type_id = u.e_type_id) = 1
+      AND (SELECT COUNT(*) FROM symbols d JOIN scopes sd ON sd.id = d.scope_id AND sd.e_scope_type = 3
+            WHERE d.name = u.name AND d.version = u.version) = 1
    UNION ALL SELECT 'symbol in a missing scope', COUNT(*) FROM symbols s WHERE NOT EXISTS (SELECT 1 FROM scopes sc WHERE sc.id = s.scope_id)";
 echo
 echo "== sapling errors in $LOG (lines with 'cannot' or ' - '; first 20)"

@@ -15,7 +15,7 @@ CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -Iinclude -Idb $(shell 
 LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang -lclang-cpp $(shell $(LLVM_CONFIG) --libs)
 
-OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o db/sql.o
+OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o link.o db/sql.o
 
 # linked as C++ for macros.o
 sapling: $(OBJS)

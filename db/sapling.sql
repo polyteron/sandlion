@@ -320,6 +320,8 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
 --	var_ref func_ref	op_a the variables or functions row: the TU's own, a header static variable, a header
 --				function, a local; a stub for what the TU only declares. In an entity-space tree an
 --				external one is always its stub (the body is every TU's); static link moves it
+--				([Claude] 0.9.0 step 7: op_a the definition, op_b the stub it went through, so the
+--				link can be undone; NULL op_b: not linked)
 --	param_ref		op_a func_id * 128 + param_idx
 --	const_ref		op_a enum_constants row
 -- dtype_id: an operator's computed type; a reference's type after implicit conversions (the variable keeps its

@@ -754,6 +754,10 @@ int main(int argc,char **argv) {
 
 	fprintf(stderr, "%d collected, %d up to date, %d failed\n", n_collected, n_current, n_failed);
 
+	// [Claude] 0.9.0 step 7 every run ends linked: the previous link undone, the TG linked again
+	if(static_link(&coll))
+		n_failed++;
+
 	clang_CompileCommands_dispose(commands);
 	clang_CompilationDatabase_dispose(cdb);
 	clang_disposeIndex(coll.index);

@@ -511,6 +511,9 @@ long		shared_function_declaration(struct collector *, CXCursor, long, const char
 void		collect_locals(struct collector *, struct function_data *, long, long);
 void		define_symbol(struct collector *, CXCursor, long);			// [Claude] 0.9.0 stage 3
 long		collect_stub(struct collector *, CXCursor);		// [Claude] 0.9.0 step 6.3 its id
+
+// link.c [Claude] 0.9.0 step 7
+int		static_link(struct collector *);
 void		row_record(struct collector *, const char *, CXCursor, long);	// [Claude] 0.9.0 step 6.3
 long		row_lookup(struct collector *, const char *, CXCursor);
 void		resolve_references(struct collector *);				// [Claude] 0.9.0 stage 3

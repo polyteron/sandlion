@@ -83,6 +83,16 @@ lseek64 under one stub). Withdrawn.
       inner record directly, without GCC's intermediate COMPONENT_REF.
       CFG adjusted in 6.2.                                           [DONE]
 7 static link within a TG
+  7.1 binding (link.c, end of every run): each undefined module-scope
+      symbol bound (p_entity_id) when exactly one TU of the TG defines the
+      link name (same version and type); references on a bound stub get
+      op_a = the definition, op_b = the stub (undo record in the node: 2-3
+      bytes per linked reference, no table). Each run first unlinks
+      (op_a = op_b, bindings cleared), so a re-collected TU (-f) leaves
+      nothing dangling. Several definitions: unbound and reported (weak/
+      alias not tokenized). Archive TGs link within themselves; which
+      members a consumer pulls is step 8.                            [DONE]
+  7.2 exports and still-unresolved symbols ascend to dynamic scope
 8 cross-DB linking
 Trees come before linking: static link then covers every reference in the
 trees in one pass. Version labels for 6-8: open.
