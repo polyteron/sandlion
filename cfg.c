@@ -132,8 +132,7 @@ static long body_child(struct function_data *fd, long idx) {
 	for(long child = first_child(fd, idx); child != NONE; child = next_child(fd, idx, child)) {
 		if(child == node->op[0] || child == node->op[1] || child == node->op[2])
 			continue;
-		if(NODE(fd, child).kind == TK_call)
-			continue;
+		// [Claude] 0.9.0 step 6.2 calls are inside expressions now, never loose children to skip
 		body = child;
 	}
 
@@ -427,7 +426,8 @@ static long build(struct cfg_ctx *ctx, long idx, long cur) {
 		case TK_noop: {
 			// Attributed statements hold a statement: build that, otherwise the noop is ordinary code
 			long body = body_child(fd, idx);
-			if(body != NONE && NODE(fd, body).kind != TK_expr)
+			// [Claude] 0.9.0 step 6.2 a statement (kinds below 0x20), not an expression or another noop
+			if(body != NONE && NODE(fd, body).kind < 0x20 && NODE(fd, body).kind != TK_noop)
 				return build(ctx, body, cur);
 			cur = ensure_block(ctx, cur);
 			append_node(ctx, cur, idx);

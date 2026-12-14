@@ -15,7 +15,7 @@ CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -Iinclude -Idb $(shell 
 LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang -lclang-cpp $(shell $(LLVM_CONFIG) --libs)
 
-OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o srg.o macros.o types.o db/sql.o
+OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o db/sql.o
 
 # linked as C++ for macros.o
 sapling: $(OBJS)
@@ -25,11 +25,15 @@ sapling: $(OBJS)
 db/schema.h: db/sapling.sql
 	cd db && xxd -i -n sapling_sql sapling.sql > schema.h.tmp && mv schema.h.tmp schema.h
 
-db/sql.o: db/schema.h
+# [Claude] 0.9.0 the build's types.db schema, the same way
+db/types_schema.h: db/types.sql
+	cd db && xxd -i -n types_sql types.sql > types_schema.h.tmp && mv types_schema.h.tmp types_schema.h
+
+db/sql.o: db/schema.h db/types_schema.h
 
 $(OBJS): include/sapling.h
 
 clean:
-	rm -f sapling $(OBJS) db/schema.h
+	rm -f sapling $(OBJS) db/schema.h db/types_schema.h
 
 .PHONY: clean

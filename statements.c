@@ -5,7 +5,6 @@
 
 #include "sapling.h"
 
-static long build_statement(struct collector *, struct function_data *, CXCursor, int);
 
 ////////////////////
 // Append a node, returns its index; bound_right is set by the caller once the children are in
@@ -13,6 +12,8 @@ long add_node(struct function_data *fd, struct collector *coll, enum tree_kind k
 
 	struct node node = {
 		.kind		= kind,
+		.dtype		= NONE,		// [Claude] 0.9.0 step 6.2
+		.raw		= 0,
 		.op		= { NONE, NONE, NONE },
 		.bound_right	= NONE,
 		.depth		= depth,
@@ -35,8 +36,7 @@ static enum CXChildVisitResult children_visitor(CXCursor cursor, CXCursor parent
 
 ////////////////////
 // Direct children of a cursor, g_array_free() it
-// [Claude] no longer static: srg.c uses it
-GArray * cursor_children(CXCursor cursor) {
+static GArray * cursor_children(CXCursor cursor) {
 
 	GArray *children = g_array_new(FALSE, FALSE, sizeof(CXCursor));
 	clang_visitChildren(cursor, &children_visitor, children);
@@ -133,7 +133,9 @@ static void build_children(struct collector *coll, struct function_data *fd, GAr
 //	while do switch	op_a cond; body by containment
 //	case		op_a value, op_b range end (case_range)
 //	goto		op_a label node, resolved after the function is walked
-static long build_statement(struct collector *coll, struct function_data *fd, CXCursor cursor, int depth) {
+//	goto_ind return	op_a expression ([Claude] 0.9.0 step 6.2)
+// [Claude] 0.9.0 step 6.2 not static: a statement expression holds a block (expressions.c)
+long build_statement(struct collector *coll, struct function_data *fd, CXCursor cursor, int depth) {
 
 	enum CXCursorKind	kind = clang_getCursorKind(cursor);
 	GArray			*children = cursor_children(cursor);
@@ -151,8 +153,26 @@ static long build_statement(struct collector *coll, struct function_data *fd, CX
 			break;
 
 		case CXCursor_DeclStmt:
+			// [Claude] 0.9.0 step 6.2 each variable's initializer, recorded for variables.initializer_id
 			idx = add_node(fd, coll, TK_decl, cursor, depth);
-			add_calls_within(coll, fd, cursor, depth + 1);
+			for(unsigned int i = 0; i < children->len; i++) {
+				CXCursor	var = g_array_index(children, CXCursor, i);
+				GArray		*parts;
+
+				if(clang_getCursorKind(var) != CXCursor_VarDecl)
+					continue;
+				parts = cursor_children(var);
+				for(unsigned int j = 0; j < parts->len; j++) {
+					CXCursor part = g_array_index(parts, CXCursor, j);
+
+					// the initializer is the last part that is an expression
+					if(j == parts->len - 1 && clang_isExpression(clang_getCursorKind(part))) {
+						struct init_site init = { var, add_expression(coll, fd, part, depth + 1) };
+						g_array_append_val(fd->inits, init);
+					}
+				}
+				g_array_free(parts, TRUE);
+			}
 			break;
 
 		case CXCursor_NullStmt:
@@ -162,6 +182,7 @@ static long build_statement(struct collector *coll, struct function_data *fd, CX
 		case CXCursor_GCCAsmStmt:
 		case CXCursor_MSAsmStmt:
 			idx = add_node(fd, coll, TK_asm, cursor, depth);
+			add_expressions_within(coll, fd, cursor, depth + 1);	// [Claude] 0.9.0 step 6.2 its operands
 			break;
 
 		case CXCursor_LabelStmt:
@@ -237,7 +258,8 @@ static long build_statement(struct collector *coll, struct function_data *fd, CX
 
 		case CXCursor_IndirectGotoStmt:
 			idx = add_node(fd, coll, TK_goto_ind, cursor, depth);
-			add_calls_within(coll, fd, cursor, depth + 1);
+			if(children->len > 0)		// [Claude] 0.9.0 step 6.2
+				SET_OP(0, add_expression(coll, fd, g_array_index(children, CXCursor, 0), depth + 1));
 			break;
 
 		case CXCursor_ContinueStmt:
@@ -250,7 +272,8 @@ static long build_statement(struct collector *coll, struct function_data *fd, CX
 
 		case CXCursor_ReturnStmt:
 			idx = add_node(fd, coll, TK_return, cursor, depth);
-			add_calls_within(coll, fd, cursor, depth + 1);
+			if(children->len > 0)		// [Claude] 0.9.0 step 6.2
+				SET_OP(0, add_expression(coll, fd, g_array_index(children, CXCursor, 0), depth + 1));
 			break;
 
 		default:
@@ -264,7 +287,7 @@ static long build_statement(struct collector *coll, struct function_data *fd, CX
 			}
 			else {
 				idx = add_node(fd, coll, TK_noop, cursor, depth);
-				add_calls_within(coll, fd, cursor, depth + 1);
+				add_expressions_within(coll, fd, cursor, depth + 1);	// [Claude] 0.9.0 step 6.2
 			}
 			break;
 	}
@@ -292,7 +315,9 @@ static enum CXChildVisitResult label_ref_visitor(CXCursor cursor, CXCursor paren
 
 ////////////////////
 // Point each goto's op_a at its label's node
-static void resolve_gotos(struct function_data *fd) {
+// [Claude] 0.9.0 step 6.2 and each label address's (&&label) by the label's name, its second token: libclang
+// gives it no reference, and the label its LabelRef child references is not equal to the label statement's cursor
+static void resolve_gotos(struct collector *coll, struct function_data *fd) {
 
 	for(unsigned int i = 0; i < fd->gotos->len; i++) {
 		long		goto_idx = g_array_index(fd->gotos, long, i);
@@ -303,6 +328,34 @@ static void resolve_gotos(struct function_data *fd) {
 		if(clang_Cursor_isNull(label) || clang_getCursorKind(label) != CXCursor_LabelStmt) {
 			label = clang_getNullCursor();
 			clang_visitChildren(node->cursor, &label_ref_visitor, &label);
+		}
+		// [Claude] 0.9.0 step 6.2
+		if(node->kind == TK_label_addr) {
+			CXToken		*tokens;
+			unsigned int	n_tokens;
+			char		*name = NULL;
+
+			clang_tokenize(coll->tu, clang_getCursorExtent(node->cursor), &tokens, &n_tokens);
+			if(n_tokens > 1) {
+				CXString cxspell = clang_getTokenSpelling(coll->tu, tokens[1]);
+				name = g_strdup(clang_getCString(cxspell));
+				clang_disposeString(cxspell);
+			}
+			clang_disposeTokens(coll->tu, tokens, n_tokens);
+
+			for(unsigned int j = 0; name && j < fd->nodes->len; j++) {
+				struct node	*target = &g_array_index(fd->nodes, struct node, j);
+				CXString	cxlabel;
+
+				if(target->kind != TK_label)
+					continue;
+				cxlabel = clang_getCursorSpelling(target->cursor);
+				if(!strcmp(clang_getCString(cxlabel), name))
+					node->op[0] = j;
+				clang_disposeString(cxlabel);
+			}
+			g_free(name);
+			continue;
 		}
 		if(clang_Cursor_isNull(label))
 			continue;
@@ -337,7 +390,7 @@ void build_function_tree(struct collector *coll, struct function_data *fd) {
 		return;
 
 	build_statement(coll, fd, body, 0);
-	resolve_gotos(fd);
+	resolve_gotos(coll, fd);
 
 	return;
 }

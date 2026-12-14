@@ -1,9 +1,10 @@
 -- Sapling: source structure for analysis viewing, a subset of the Redwood schema
 --
--- One database per project, every TU of compile_commands.json, written by one libclang pass per TU:
+-- One database per project, every TU of compile_commands.json, or [Claude] with -s/-g one per translation group
+-- (TG): the TUs of that TG's objects. Written by one libclang pass per TU:
 -- functions, control nodes with extents, basic blocks and CFG edges, call sites, preprocessor-skipped ranges,
--- macro definitions and uses [Claude], types [Claude].
--- No declarations or scoping yet. Node kinds keep Redwood's numbering.
+-- macro definitions and uses [Claude], types [Claude], [Claude] 0.9.0 scopes and functions as Redwood has them.
+-- Node kinds keep Redwood's numbering.
 --
 -- Extents are inline: file_id, begin line/col, end line/col; lines and columns are 1-based, clang columns (bytes),
 -- the end is the position just past the last character.
@@ -18,6 +19,7 @@
 -- collector_version
 -- created		(date)
 -- root			(resolved root directory: files under it are native, -r, default the build dir)
+-- translation_group	[Claude] the TG the database holds (-g), its output relative to the build base
 
 ----------------------------------------
 DROP TABLE IF EXISTS "meta";
@@ -65,11 +67,59 @@ DROP TABLE IF EXISTS "translation_units";
 CREATE TABLE "translation_units" (
         id            		INTEGER PRIMARY KEY,
 	file_id			INTEGER NOT NULL REFERENCES files(id),
+	-- [Claude] 0.9.0 the database's TG; NULL without -s/-g
+	translation_group_id	INTEGER REFERENCES translation_groups(id),
 	-- hash of the compile directory and arguments; a TU is stale when it changes
 	args_hash		BLOB,
 
 	UNIQUE(file_id)
 ) STRICT;
+
+-- [Claude] 0.9.0 TRANSLATION GROUPS ------------------------------
+-- From the TG list tools/barebear_tgs.pl makes of a barebear spec. Rows: the database's own TG (meta
+-- translation_group), and every TG it links, by identity only: a TG of the build by v_filepath (and so_name),
+-- a library from outside the build by cc_name until its own build is collected.
+-- Redwood's table; v_filepath holds the build output relative to the build base until install locations are known
+----------------------------------------
+DROP TABLE IF EXISTS "translation_groups";
+----------------------------------------
+CREATE TABLE "translation_groups" (
+	id		INTEGER PRIMARY KEY,
+	-- static,shared (library)
+	-- dynamic (executable)
+	e_tg_type	TEXT,
+	-- link name or short name for libraries, eg -lz libz
+	cc_name		TEXT,
+	-- identifying name for library
+	so_name		TEXT,
+	-- location, as if it were installed
+	v_filepath	TEXT
+) STRICT;
+
+-- Static archives a TG links, in link order (ld scans archives in command line order); nothing of them is
+-- named in the output ELF
+----------------------------------------
+DROP TABLE IF EXISTS "tg_static";
+----------------------------------------
+CREATE TABLE "tg_static" (
+	tg_id		INTEGER NOT NULL REFERENCES translation_groups(id),
+	seq		INTEGER NOT NULL,
+	archive_id	INTEGER NOT NULL REFERENCES translation_groups(id),
+	-- placed between -Wl,--whole-archive and -Wl,--no-whole-archive
+	whole_archive	INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (tg_id, seq)
+) WITHOUT ROWID, STRICT;
+
+-- DT_NEEDED: shared libraries a TG needs, in link order (the loader searches them in this order)
+----------------------------------------
+DROP TABLE IF EXISTS "tg_needed";
+----------------------------------------
+CREATE TABLE "tg_needed" (
+	tg_id		INTEGER NOT NULL REFERENCES translation_groups(id),
+	seq		INTEGER NOT NULL,
+	needed_id	INTEGER NOT NULL REFERENCES translation_groups(id),
+	PRIMARY KEY (tg_id, seq)
+) WITHOUT ROWID, STRICT;
 
 -- Every file a TU reads, the TU's own file included
 -- version is the file's version when the TU was collected: the TU is stale when the file has changed since
@@ -113,6 +163,7 @@ CREATE TABLE "e_tree_kind" (
 ) STRICT;
 ----------
 -- Redwood's statement kinds and ids; expressions are only recorded as conditions and call sites
+-- [Claude] 0.9.0 step 6.2 and Redwood's expression kinds: expressions are full trees
 INSERT INTO "e_tree_kind" (id, label) VALUES
     -- 0x00-0x1F statements
     -- 0x00 basic
@@ -137,10 +188,107 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
     (0x1A, 'return'),
     (0x1B, 'goto'),
     (0x1C, 'goto_ind'),
-    -- Sapling only: an expression statement or condition recorded by extent, without its subtree
-    (0x1F, 'expr'),
+
+    -- 0x20 literals
+    (0x20, 'int_lit'),
+    (0x21, 'float_lit'),
+    (0x22, 'char_lit'),
+    (0x23, 'str_lit'),
+    -- 0x28 references
+    (0x28, 'var_ref'),
+    (0x29, 'param_ref'),
+    (0x2A, 'func_ref'),
+    (0x2B, 'const_ref'),
+
+    -- 0x30 assignment and init
+    (0x30, 'copy'),
+    (0x31, 'init'),
+    (0x32, 'construct'),
+    (0x33, 'designator'),
+    -- 0x38 type operand in a slot
+    (0x38, 'cast'),
+    (0x39, 'sizeof_type'),
+    (0x3A, 'alignof'),
+    (0x3B, 'offsetof'),
+    (0x3C, 'va_arg'),
+    (0x3D, 'compound_literal'),
+
+    -- 0x40 binary operations
+    (0x40, 'add'),
+    (0x41, 'sub'),
+    (0x42, 'mult'),
+    (0x43, 'div'),
+    (0x44, 'mod'),
+    (0x45, 'lshift'),
+    (0x46, 'rshift'),
+    (0x47, 'bit_and'),
+    (0x48, 'bit_or'),
+    (0x49, 'bit_xor'),
+    -- 0x50 compound assignment (binary | 0x10)
+    (0x50, 'copy_add'),
+    (0x51, 'copy_sub'),
+    (0x52, 'copy_mult'),
+    (0x53, 'copy_div'),
+    (0x54, 'copy_mod'),
+    (0x55, 'copy_lshift'),
+    (0x56, 'copy_rshift'),
+    (0x57, 'copy_bit_and'),
+    (0x58, 'copy_bit_or'),
+    (0x59, 'copy_bit_xor'),
+
+    -- 0x60 access
+    (0x60, 'addrof'),
+    (0x61, 'deref'),
+    (0x62, 'subscript'),
+    (0x63, 'member'),
+    (0x64, 'member_ptr'),
+    (0x65, 'diff_ptr'),
+    -- 0x68 comparison (negation = id ^ 1)
+    (0x68, 'eq'),
+    (0x69, 'ne'),
+    (0x6A, 'lt'),
+    (0x6B, 'ge'),
+    (0x6C, 'gt'),
+    (0x6D, 'le'),
     -- 0x70 other expressions
-    (0x72, 'call');
+    (0x70, 'cond'),
+    (0x71, 'comma'),
+    (0x72, 'call'),
+    (0x73, 'paren'),
+    (0x74, 'sizeof_expr'),
+    -- 0x78 logical
+    (0x78, 'log_and'),
+    (0x79, 'log_or'),
+    (0x7A, 'log_not'),
+    -- 0x7C unary
+    (0x7C, 'neg'),
+    (0x7D, 'pos'),
+    (0x7E, 'bit_not'),
+
+    -- 0x80 inc/dec (bit 0 = dec, bit 1 = pre, bit 2 = pointer)
+    (0x80, 'inc'),
+    (0x81, 'dec'),
+    (0x82, 'inc_pre'),
+    (0x83, 'dec_pre'),
+    (0x84, 'inc_ptr'),
+    (0x85, 'dec_ptr'),
+    (0x86, 'inc_ptr_pre'),
+    (0x87, 'dec_ptr_pre'),
+    -- 0x88 complex
+    (0x88, 'cplx_real'),
+    (0x89, 'cplx_imag'),
+    (0x8A, 'conjugate'),
+    -- 0x90 rare and GNU expressions
+    (0x90, 'generic'),
+    (0x91, 'stmt_expr'),
+    (0x92, 'label_addr'),
+
+    -- 0xC0 pointer binary (binary | 0x80)
+    (0xC0, 'add_ptr'),
+    (0xC1, 'sub_ptr'),
+    -- 0xD0 pointer compound assignment (binary | 0x80 | 0x10)
+    (0xD0, 'copy_add_ptr'),
+    (0xD1, 'copy_sub_ptr');
 
 -- Nested set: id is bound_left, a subtree is the range [id, bound_right]
 -- op slots, node ids:
@@ -149,7 +297,34 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
 --	while do switch	op_a cond; body by containment
 --	case		op_a value expression
 --	goto		op_a label node
+--	goto_ind return	op_a expression ([Claude] 0.9.0 step 6.2)
 -- case, default and label are contained by their parents
+-- [Claude] 0.9.0 step 6.2 expressions: op slots in GCC's operand order (TREE_OPERAND 0, 1, 2), a child node's id,
+-- or for a leaf the row it stands for (the node kind says which table):
+--	binary ops, copy, compound assignment, comparisons, logical, comma	op_a left, op_b right
+--	unary ops, inc/dec, addrof, deref, paren, sizeof_expr, cplx_*		op_a operand
+--	subscript		op_a array or pointer, op_b index
+--	member member_ptr	op_a object or pointer, op_b records row, op_c the field's field_idx
+--	cond			op_a condition, op_b then, op_c else
+--	call			op_a callee; arguments by containment, in order
+--	cast			op_a operand, op_b derived_types row (target type)
+--	sizeof_type alignof	op_a derived_types row (operand type) when the operand is a lone type name; libclang
+--				gives no operand type, so NULL for a builtin or derived one (sizeof(int), sizeof(struct s *))
+--	va_arg			op_a the va_list expression, op_b derived_types row
+--	compound_literal	op_a its construct
+--	construct		elements by containment, in order (designators are not recorded)
+--	stmt_expr		its block by containment
+--	label_addr		op_a label node
+--	int_lit char_lit	op_a numeric_literals row; float_lit the same, the double's bits as the integer
+--	str_lit			op_a string_literals row (raw_literals when libclang cannot evaluate it: its spelling)
+--	var_ref func_ref	op_a the variables or functions row: the TU's own, a header static variable, a header
+--				function, a local; a stub for what the TU only declares. In an entity-space tree an
+--				external one is always its stub (the body is every TU's); static link moves it
+--	param_ref		op_a func_id * 128 + param_idx
+--	const_ref		op_a enum_constants row
+-- dtype_id: an operator's computed type; a reference's type after implicit conversions (the variable keeps its
+-- declared type). A declaration's initializer is its decl node's child, variables.initializer_id points at it.
+-- An expression libclang does not expose is a noop holding its operands
 ----------------------------------------
 DROP TABLE IF EXISTS "trees";
 ----------------------------------------
@@ -157,6 +332,7 @@ DROP TABLE IF EXISTS "trees";
 CREATE TABLE "trees" (
         id              INTEGER PRIMARY KEY, -- also 'bound_left'
         e_node_kind     INTEGER NOT NULL REFERENCES e_tree_kind(id),
+        dtype_id        INTEGER REFERENCES derived_types(id),	-- [Claude] 0.9.0 step 6.2 Redwood's
         op_a		INTEGER,
         op_b		INTEGER,
         op_c		INTEGER,
@@ -175,12 +351,41 @@ CREATE TABLE "trees" (
 ) STRICT;
 CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
 
+-- [Claude] 0.9.0 step 6.2 Redwood's literal tables. Departure: UNIQUE(value), one row per distinct value
+----------------------------------------
+DROP TABLE IF EXISTS "numeric_literals";
+----------------------------------------
+CREATE TABLE "numeric_literals" (
+	id	INTEGER PRIMARY KEY,
+	value	INTEGER NOT NULL UNIQUE
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "string_literals";
+----------------------------------------
+CREATE TABLE "string_literals" (
+	id	INTEGER PRIMARY KEY,
+	value	TEXT NOT NULL UNIQUE
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "raw_literals";
+----------------------------------------
+CREATE TABLE "raw_literals" (
+	id	INTEGER PRIMARY KEY,
+	value	BLOB NOT NULL UNIQUE
+) STRICT;
+
 -- TYPES [Claude] 0.9.0 --------------------------------------------
 --
 -- Redwood's type tables. A TU stores the types of what it defines or references, and everything beneath
 -- them. Types have no scope and are never cleaned up.
--- A record, typedef or enum is keyed by its declaration's expansion location plus a SHA1 of its content, so
--- the same location compiled differently (macros, flags) is a separate row. The content hash covers the name,
+-- A record, typedef or enum is keyed by a SHA1 of its content ([Claude] 0.9.0 step 6.2: no longer by its
+-- location too: glibc writes the same typedef in several headers, pid_t in sys/types.h, sched.h, fcntl.h,
+-- time.h, each guarded, and the location split one type into four rows, and every body using it into four; as
+-- C, BTF dedup and Redwood's lexical shape have it, name and content are the type; file_id, line and col are where
+-- the storing TU saw it), so the same location compiled differently (macros, flags) is a separate row. The
+-- content hash covers the name,
 -- and for a record each field's name, offsets, bit width and type. A record, typedef or enum it refers to
 -- contributes its kind and name, never its location; held by value it also contributes its content hash. Under
 -- a pointer, in a function's return or parameters, or as a typedef's target it contributes only kind and name,
@@ -326,7 +531,7 @@ CREATE TABLE "typedefs" (
 	typedef_chain		BLOB NOT NULL,
 	canonical_dtype_id	INTEGER NOT NULL REFERENCES derived_types(id),
 
-	UNIQUE(file_id, line, col, hash)
+	UNIQUE(hash)		-- [Claude] 0.9.0 step 6.2 was UNIQUE(file_id, line, col, hash)
 ) STRICT;
 
 -- A record without a definition in the TU has no fields and a NULL sizeof
@@ -352,7 +557,7 @@ CREATE TABLE "records" (
 	flags		INTEGER NOT NULL DEFAULT 0,
 	sizeof		INTEGER,
 
-	UNIQUE(file_id, line, col, hash)
+	UNIQUE(hash)		-- [Claude] 0.9.0 step 6.2 was UNIQUE(file_id, line, col, hash)
 ) STRICT;
 
 -- The records, typedefs and enums each TU saw. Types are keyed by content, not by where they are written, so
@@ -370,6 +575,29 @@ CREATE TABLE "tu_types" (
 	type_id		INTEGER NOT NULL,
 	PRIMARY KEY (tu_id, kind, type_id)
 ) WITHOUT ROWID, STRICT;
+
+-- [Claude] 0.9.0 A type's identity across databases: a 64-bit signature (as DWARF's type signatures), the first 8
+-- bytes of a SHA1, big-endian, as a signed integer. Ids stay local to a database; a type in two databases is the
+-- same type when the signatures match (confirmed against the content on a match). What is hashed, strings with
+-- their NUL, numbers as decimal strings:
+--	typedef, record, enum	"N", kind, its content hash ([Claude] 0.9.0 step 6.2: no location, as the row)
+--	prototype		"P", is_variadic, the signature of each type of dtype_list in order
+--	derived type		"D", root_type_id, qualifier_flags, the signature of p_definition_id (0 for none), then
+--				per chain link its qualifier_flags and size_array
+-- Types that share name and content are one type (C has no one-definition rule; differing content gives a
+-- differing hash).
+----------------------------------------
+DROP TABLE IF EXISTS "type_signatures";
+----------------------------------------
+CREATE TABLE "type_signatures" (
+	-- the table type_id is in, by root_types id: 22 typedefs, 23 struct and 24 union (records),
+	-- 25 enumerations, 26 prototypes; 0 derived_types
+	kind		INTEGER NOT NULL,
+	type_id		INTEGER NOT NULL,
+	signature	INTEGER NOT NULL,
+	PRIMARY KEY (kind, type_id)
+) WITHOUT ROWID, STRICT;
+CREATE INDEX "type_signatures_signature" ON "type_signatures" (signature);
 
 -- An incomplete or partial record and a complete record taken to be the same type. Filled by a later pass
 -- that sees across TUs (by tag and association); the complete side may be synthesized from partial ones
@@ -418,7 +646,7 @@ CREATE TABLE "enumerations" (
 	-- only integer types
 	base_type_id	INTEGER NOT NULL REFERENCES root_types(id),
 
-	UNIQUE(file_id, line, col, hash)
+	UNIQUE(hash)		-- [Claude] 0.9.0 step 6.2 was UNIQUE(file_id, line, col, hash)
 ) STRICT;
 
 ----------------------------------------
@@ -433,95 +661,287 @@ CREATE TABLE "enum_constants" (
 	UNIQUE(enum_id, identifier)
 ) STRICT;
 
--- SYMBOLS ---------------------------------------------------------
+-- [Claude] 0.9.0 ENTITIES ------------------------------------------
+-- Redwood's scopes, functions and func_params. Scope and entity space are kept apart (worklog_0.9.0.MD):
+-- scope is C's and the linker's namespaces; entity space holds what is stored once whatever number of TUs use
+-- it, and has no scope. A function defined in the TU's own source file is a row in the TU's scope; one defined
+-- in a header is entity space (scope_id NULL, tu_id NULL), stored once, and kept only when some kept function
+-- references it.
 
 ----------------------------------------
-DROP TABLE IF EXISTS "e_symbol_kind";
+DROP TABLE IF EXISTS "scope_types";
 ----------------------------------------
-CREATE TABLE "e_symbol_kind" (
+CREATE TABLE "scope_types" (
 	id	INTEGER PRIMARY KEY,
 	label	TEXT NOT NULL
 ) STRICT;
 ----------
-INSERT INTO "e_symbol_kind" (id, label) VALUES
-	(0,'function'),
-	(1,'variable'),
-	(2,'parameter'),
-	(3,'field'),
-	(4,'other');
+INSERT INTO "scope_types" (id, label) VALUES
+	(1, 'dynamic'),	-- EXTERN/Default
+	(2, 'module'),	-- HIDDEN
+	(3, 'tu'),	-- STATIC
+	(4, 'function'),-- scoped to a function
+	-- scoped in some statement
+	(5, 'block');
 
--- [Claude] where a symbol is visible, from its declaration's linkage, storage class and kind
 ----------------------------------------
-DROP TABLE IF EXISTS "e_symbol_scope";
+DROP TABLE IF EXISTS "scopes";
 ----------------------------------------
-CREATE TABLE "e_symbol_scope" (
-	id	INTEGER PRIMARY KEY,
-	label	TEXT NOT NULL
-) STRICT;
-----------
-INSERT INTO "e_symbol_scope" (id, label) VALUES
-	(0,'unknown'),		-- not resolved yet, or no declaration seen
-	(1,'global'),		-- external linkage
-	(2,'file'),		-- internal linkage: file-scope static
-	(3,'local'),		-- block scope, automatic or register
-	(4,'local static'),	-- block scope, static
-	(5,'parameter'),
-	(6,'field');
-
--- Every USR named once: defined functions and every callee, including those no TU defines and the
--- variables, parameters and fields calls through a pointer go through
-----------------------------------------
-DROP TABLE IF EXISTS "symbols";
-----------------------------------------
-CREATE TABLE "symbols" (
+CREATE TABLE "scopes" (
 	id		INTEGER PRIMARY KEY,
-	e_symbol_kind	INTEGER NOT NULL REFERENCES e_symbol_kind(id),
-	usr		TEXT NOT NULL UNIQUE,
-	name		TEXT NOT NULL,
-	-- [Claude] scope; a parameter's position in its function, from 1 (0 for everything else)
-	e_symbol_scope	INTEGER NOT NULL DEFAULT 0 REFERENCES e_symbol_scope(id),
-	param_pos	INTEGER NOT NULL DEFAULT 0
+	parent_id	INTEGER REFERENCES scopes(id),
+	-- dynamic, module, tu, function block
+	e_scope_type	INTEGER NOT NULL,
+	-- id of tu, file, func, or block
+	-- [Claude] module: the database's translation_groups id (NULL without -s/-g); tu: translation_units id
+	bind_id		INTEGER,
+
+	UNIQUE(parent_id, e_scope_type, bind_id)
 ) STRICT;
 
--- One row per definition: a function defined in a header (static inline) is stored once, by the first TU
--- that defines it; tu_functions records every TU that defines it
 ----------------------------------------
 DROP TABLE IF EXISTS "functions";
 ----------------------------------------
 CREATE TABLE "functions" (
         id              INTEGER PRIMARY KEY,
-	-- the TU the definition was collected from: its preprocessing (skipped ranges) is the one the tree shows
-	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
-	symbol_id	INTEGER NOT NULL REFERENCES symbols(id),
+	-- [Claude] the TU that collected a definition in its own source file; NULL in entity space
+	tu_id		INTEGER REFERENCES translation_units(id),
 
-	-- body, the root node of the function's tree
-	tree_id		INTEGER NOT NULL REFERENCES trees(id),
-	entry_block_id	INTEGER REFERENCES basic_blocks(id),
-	exit_block_id	INTEGER REFERENCES basic_blocks(id),
+	prototype_id    INTEGER	REFERENCES prototypes(id),
+	-- requires constraing check on mangement layer
+	-- [Claude] NULL until declarations are collected (0.9.0 stage 2)
+	declaration_id	INTEGER REFERENCES declarations(id),
+	-- [Claude] external linkage only: the defined symbol (TU scope), or for a stub the undefined one (module scope)
+	symbol_id	INTEGER REFERENCES symbols(id),
 
-	-- extent, signature through closing brace
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	begin_line	INTEGER NOT NULL,
-	begin_col	INTEGER NOT NULL,
-	end_line	INTEGER NOT NULL,
-	end_col		INTEGER NOT NULL,
+        name            TEXT,
+	-- [Claude] NULL in entity space (a definition from a header, a stub)
+	scope_id	INTEGER REFERENCES scopes(id),
 
-	-- a USR names one definition per defining file; functions defined apart under one USR (each program's
-	-- main) stay separate
-	UNIQUE(symbol_id, file_id)
+	-- [Claude] bits: 0 inline, 1 variadic (Redwood's TODO: roll is_inlined into flags)
+	-- [Claude] 0.9.0 step 6.3 bit 2 builtin: a compiler builtin (__builtin_expect), as GCC has it a function
+	-- declaration of a builtin class; entity space, one per name and prototype, no tree, no symbol, no declaration
+	flags		INTEGER NOT NULL DEFAULT 0,
+
+	-- tree structure, this is our function body
+	-- [Claude] NULL for a stub: a function with no authority and no body (an extern the TU references but does not
+	-- define), entity space, one per (declaration, symbol)
+	tree_id		INTEGER	REFERENCES trees(id),
+
+	UNIQUE(scope_id, name)
 ) STRICT;
-CREATE INDEX "functions_extent" ON "functions" (file_id, begin_line);
+CREATE INDEX "functions_tu" ON "functions" (tu_id);
 
--- Every function each TU defines, its own and the headers' it includes
 ----------------------------------------
-DROP TABLE IF EXISTS "tu_functions";
+DROP TABLE IF EXISTS "func_params";
 ----------------------------------------
-CREATE TABLE "tu_functions" (
-	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
-	function_id	INTEGER NOT NULL REFERENCES functions(id),
-	PRIMARY KEY (tu_id, function_id)
+CREATE TABLE "func_params" (
+	func_id		INTEGER NOT NULL REFERENCES functions(id),
+	param_idx	INTEGER NOT NULL CHECK (param_idx BETWEEN 0 AND 127),
+        dtype_id        INTEGER NOT NULL REFERENCES derived_types(id),
+        identifier      TEXT, -- Not all params have identifiers
+	PRIMARY KEY (func_id, param_idx)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX "tu_functions_function" ON "tu_functions" (function_id);
+
+-- [Claude] 0.9.0 stage 2: Redwood's source_locations, declarations and variables
+----------------------------------------
+DROP TABLE IF EXISTS "source_locations";
+----------------------------------------
+CREATE TABLE "source_locations" (
+	id		INTEGER PRIMARY KEY,
+        file_id         INTEGER NOT NULL REFERENCES files(id),
+        line            INTEGER,
+        col             INTEGER,
+	-- for areas obscured behind preprocessing (macros)
+	-- [Claude] NULL for now: locations are expansion locations
+	sub_location_id	INTEGER,
+
+	UNIQUE(file_id,line,col)
+) STRICT;
+----------
+INSERT INTO "source_locations" (id,file_id,line,col) VALUES
+	(0,0,0,0);
+
+----------------------------------------
+DROP TABLE IF EXISTS "declaration_kinds";
+----------------------------------------
+CREATE TABLE "declaration_kinds" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL
+) STRICT;
+----------
+INSERT INTO "declaration_kinds" (id, label) VALUES
+	(1, 'typedef'),
+	(2, 'record'),
+	(3, 'field'),
+	(4, 'enum'),
+	(5, 'constant'),
+	(6, 'function'),
+	(7, 'param'),
+	(8, 'variable'),
+	(9, 'label');
+
+-- [Claude] Only referenced or defined declarations are kept. scope_id: the scope the declared entity is in (tu,
+-- function, block), NULL in entity space (a header's function, a header static variable's shared declaration,
+-- a stub's).
+-- definition_id by kind: functions id, variables id, func_id * 128 + param_idx for a parameter; NULL for a header
+-- static variable, whose storage is one variables row per TU (each pointing back with declaration_id)
+----------------------------------------
+DROP TABLE IF EXISTS "declarations";
+----------------------------------------
+CREATE TABLE "declarations" (
+        id              INTEGER PRIMARY KEY,
+	-- ^^^
+        e_decl_kind     INTEGER NOT NULL REFERENCES declaration_kinds(id),
+	-- TODO: For function params- composite key is function_id * 128 + param_idx
+        definition_id   INTEGER,
+	-- TU, function, or block
+	scope_id	INTEGER,
+        src_loc_id      INTEGER NOT NULL REFERENCES source_locations(id),
+	src_range_end	INTEGER REFERENCES source_locations(id)
+) STRICT;
+CREATE INDEX "declarations_loc" ON "declarations" (src_loc_id);
+CREATE INDEX "declarations_scope" ON "declarations" (scope_id);
+
+----------------------------------------
+DROP TABLE IF EXISTS "e_store_class";
+----------------------------------------
+CREATE TABLE "e_store_class" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT
+) STRICT;
+----------
+INSERT INTO "e_store_class" (id,label) VALUES
+	(0,'none'), -- auto if in function scope
+	(1,'register'),
+	(2,'static'),
+	(3,'extern'),
+	(4,'thread'),
+	(6,'thread static'),
+	(7,'thread extern');
+
+-- Constraint for valid field: !5 && <= 7;
+-- [Claude] bind_id: the tree node of the block that bounds an automatic variable's lifetime (GCC's BIND_EXPR);
+-- 0 when it is not bound to a block (static storage, extern, thread-local), e_store_class gives the space.
+-- A header static variable: one row per TU that references it, in the TU's scope (each TU has its own object)
+----------------------------------------
+DROP TABLE IF EXISTS "variables";
+----------------------------------------
+CREATE TABLE "variables" (
+        id              INTEGER PRIMARY KEY,
+	-- declaration_id points back to the defining declartions
+	-- requires constraing check on mangement layer
+	declaration_id	INTEGER NOT NULL REFERENCES declarations(id), 
+	symbol_id	INTEGER REFERENCES symbols(id),
+
+        dtype_id        INTEGER NOT NULL REFERENCES derived_types(id),
+
+	-- [Claude] NULL for a stub (an extern variable the TU references but does not define: e_store_class extern,
+	-- bind_id 0), entity space, one per (declaration, symbol); departure: Redwood has NOT NULL
+	scope_id	INTEGER,
+        identifier      TEXT    NOT NULL,
+
+	initializer_id	INTEGER, -- Points to branch in trees.
+	
+	-- Where the variable storage is managed
+	bind_id		INTEGER, 
+	e_store_class	INTEGER NOT NULL
+		 CHECK (e_store_class BETWEEN 0 AND 7 AND e_store_class != 5),
+
+	UNIQUE(scope_id, identifier)
+) STRICT;
+CREATE INDEX "variables_declaration" ON "variables" (declaration_id);
+
+-- [Claude] 0.9.0 stage 3: Redwood's symbols. External linkage only (no rows for statics); name is the link name
+-- (an asm label applies). A symbol the TU defines is in its TU scope (an object file's .symtab), p_entity_id the
+-- functions or variables row (by e_type_id: FUNC functions, OBJECT and TLS variables). One the TU references
+-- but does not define is in module scope, shared by the TG's TUs, p_entity_id NULL until static link binds it.
+-- e_bind_id GLOBAL until weak attributes are read.
+
+-- elf.h: ST_TYPE  - STT_xxx
+----------------------------------------
+DROP TABLE IF EXISTS "e_sym_type";
+----------------------------------------
+CREATE TABLE "e_sym_type" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL UNIQUE
+) STRICT;
+----------
+INSERT INTO "e_sym_type" (id,label)
+	VALUES
+	(0, 'NOTYPE'),
+	(1, 'OBJECT'),
+	(2, 'FUNC'),
+	(3, 'SECTION'),
+	(4, 'FILE'),
+	(5, 'COMMON'),
+	(6, 'TLS'),
+	(10,'GNU_IFUNC');
+
+
+-- elf.h: ST_BIND  - STB_xxx
+----------------------------------------
+DROP TABLE IF EXISTS "e_sym_binding";
+----------------------------------------
+CREATE TABLE "e_sym_binding" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL UNIQUE
+) STRICT;
+----------
+INSERT INTO "e_sym_binding" (id,label)
+	VALUES
+	(0,  'LOCAL'),
+	(1,  'GLOBAL'),
+	(2,  'WEAK'),
+	(10, 'GNU_UNIQUE');
+
+
+-- elf.h: st_other(bits 0-2) - STV_xxx
+----------------------------------------
+DROP TABLE IF EXISTS "e_sym_visibility";
+----------------------------------------
+CREATE TABLE "e_sym_visibility" (
+	id	INTEGER PRIMARY KEY,
+	label	TEXT NOT NULL UNIQUE
+) STRICT;
+----------
+INSERT INTO "e_sym_visibility" (id,label)
+	VALUES
+	(0, 'DEFAULT'),
+	(1, 'INTERNAL'),
+	(2, 'HIDDEN'),
+	(3, 'PROTECTED');
+
+----------------------------------------
+DROP TABLE IF EXISTS "symbols";
+----------------------------------------
+CREATE TABLE "symbols" (
+	id		INTEGER PRIMARY KEY,
+        name            TEXT,
+        version 	TEXT NOT NULL DEFAULT '',
+	scope_id	INTEGER NOT NULL,
+	p_entity_id	INTEGER,
+
+	
+        -- ENUM: NOTYPE OBJECT FUNC SECTION FILE COMMON TLS GNU_IFUNC 
+        e_type_id       INTEGER NOT NULL REFERENCES e_sym_type(id), 
+        -- ENUM: LOCAL GLOBAL WEAK GNU_UNIQUE 
+        e_bind_id      	INTEGER NOT NULL REFERENCES e_sym_binding(id), 
+        -- ENUM: DEFAULT INTERNAL HIDDEN PROTECTED 
+        e_visibility_id INTEGER NOT NULL REFERENCES e_sym_visibility(id),
+--      section         TEXT(3)
+	UNIQUE(name, version, scope_id)
+) STRICT;
+
+-- [Claude] 0.9.0 Entity space: a header function's body by content (SHA1 over its tree's nodes, kinds, extents
+-- and depths), so the next TU that includes the header finds the stored function instead of storing it again
+----------------------------------------
+DROP TABLE IF EXISTS "function_bodies";
+----------------------------------------
+CREATE TABLE "function_bodies" (
+	hash		BLOB PRIMARY KEY,
+	function_id	INTEGER NOT NULL REFERENCES functions(id)
+) WITHOUT ROWID, STRICT;
 
 
 -- CONTROL FLOW GRAPHS ---------------------------------------------
@@ -591,82 +1011,6 @@ CREATE TABLE "cfg_edges" (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX "cfg_edges_function" ON "cfg_edges" (function_id);
 CREATE INDEX "cfg_edges_dest" ON "cfg_edges" (dest_id);
-
--- Call edges, one per call site: the calling function and the symbol called; a direct call's callee is a
--- function symbol, a call through a pointer's is the variable, parameter or field it goes through, and a
--- computed call has none; the site is its tree node, whose extent is its location
-----------------------------------------
-DROP TABLE IF EXISTS "calls";
-----------------------------------------
-CREATE TABLE "calls" (
-	node_id		INTEGER PRIMARY KEY REFERENCES trees(id),
-	caller_id	INTEGER NOT NULL REFERENCES functions(id),
-	callee_id	INTEGER REFERENCES symbols(id)
-) WITHOUT ROWID, STRICT;
-CREATE INDEX "calls_caller" ON "calls" (caller_id);
-CREATE INDEX "calls_callee" ON "calls" (callee_id);
-
---- ADDED 02 Dec 2026: semantic relation graph support
-----------------------------------------
-DROP TABLE IF EXISTS "sym_locations"; 
-----------------------------------------
--- [Claude] one row per symbol reference or declaration (occurrence), in function bodies and at file scope;
--- srg_edges join occurrences. A reference written as a macro argument sits where it is written; one in a
--- macro's body sits at the expansion site, so a symbol referenced there more than once is one occurrence
-CREATE TABLE "sym_locations" (
-	id		INTEGER PRIMARY KEY,
-	symbol_id	INTEGER NOT NULL REFERENCES symbols(id),
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	line		INTEGER NOT NULL,
-	col		INTEGER NOT NULL,
-	-- These below might be used for a DFG
-	-- block_id	INTEGER REFERENCES basic_blocks,
-	-- seq_num	INTEGER
-
-	-- [Claude] also the index for pulling a file's occurrences
-	UNIQUE(file_id, line, col, symbol_id)
-) STRICT;
-
-----------------------------------------
-DROP TABLE IF EXISTS "e_sem_rel_type";
-----------------------------------------
-CREATE TABLE "e_sem_rel_type" (
-	id	INTEGER NOT NULL PRIMARY KEY,
-	label	TEXT
-);
-------
-INSERT INTO "e_sem_rel_type" (id, label) VALUES
-	(0, 'copy'),
-	(1, 'operation'),  -- arithmetic, bit-wise logic/shifting
-	(2, 'subscript'),  -- as index, or array
-	(3, 'reference'),  -- pointer alias or dereference
-	(4, 'comparison'), -- relational operator
-	(5, 'argument'),   -- argument/parameter association
-	(6, 'return'),	   -- return by function
-			   -- related as struct/member
-	(7, 'member');     
---
--- Semantic relation graph. For any variable, it models
--- the all 1st order relations and association types.
---
-----------------------------------------
-DROP TABLE IF EXISTS "srg_edges";
-----------------------------------------
--- [Claude] an edge joins two occurrences of one expression, kind from the operator where their paths in the
--- expression meet; adirectional, stored once with occ_a_id < occ_b_id. Both ends are in the same file, so a
--- file's edges are those whose occ_a_id is one of its occurrences
-CREATE TABLE "srg_edges" (
-	occ_a_id	INTEGER NOT NULL REFERENCES sym_locations(id),
-	occ_b_id	INTEGER NOT NULL REFERENCES sym_locations(id),
-	reltype_id	INTEGER NOT NULL REFERENCES e_sem_rel_type(id),
-	-- [Claude] an argument edge's argument position, from 1, matching the callee's symbols.param_pos; 0 for other kinds
-	arg_pos		INTEGER NOT NULL DEFAULT 0,
-
-	CHECK (occ_a_id < occ_b_id),
-	PRIMARY KEY (occ_a_id, occ_b_id, reltype_id, arg_pos)
-) WITHOUT ROWID, STRICT;
-
-
 
 -- MACROS ----------------------------------------------------------
 -- [Claude] 0.8.8

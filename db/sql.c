@@ -9,9 +9,13 @@
 
 #include "sapling.h"
 #include "schema.h"
+#include "types_schema.h"		// [Claude] 0.9.0 db/types.sql
 
 static int prepare(sqlite3 *, sqlite3_stmt **, const char *);
 static int step_done(sqlite3 *, sqlite3_stmt *, const char *);
+static long step_find(sqlite3_stmt *);						// [Claude] 0.9.0
+static long step_insert(sqlite3 *, sqlite3_stmt *, const char *);		// [Claude] 0.9.0
+static void bind_text_or_null(sqlite3_stmt *, int, const char *);		// [Claude] 0.9.0
 static int sql_check_version(sqlite3 *, const char *);		// [Claude]
 static int sql_drop_unused_macros(sqlite3 *);			// [Claude]
 
@@ -31,9 +35,10 @@ int sql_exec(sqlite3 *db, const char *text) {
 
 /////////////////////////////////
 // Tables from db/sapling.sql, built into schema.h
-static int sql_mk_tables(sqlite3 *db) {
+// [Claude] 0.9.0 or from the schema given (db/types.sql for types.db)
+static int sql_mk_tables(sqlite3 *db, const unsigned char *schema, unsigned int schema_len) {
 
-	char *text = g_strndup((const char *) sapling_sql, sapling_sql_len);
+	char *text = g_strndup((const char *) schema, schema_len);
 	int result = sql_exec(db, text);
 	g_free(text);
 
@@ -42,7 +47,8 @@ static int sql_mk_tables(sqlite3 *db) {
 
 /////////////////////////////////
 // Open the database, creating its tables when the file is new
-int sql_db_open(sqlite3 **db, const char *filename) {
+// [Claude] 0.9.0 from the schema given: sql_db_open() and sql_types_db_open() below
+static int db_open(sqlite3 **db, const char *filename, const unsigned char *schema, unsigned int schema_len) {
 
 	struct stat	filestat;
 	int		need_tables;
@@ -74,7 +80,7 @@ int sql_db_open(sqlite3 **db, const char *filename) {
 	sql_exec(*db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
 	if(need_tables) {
-		result = sql_mk_tables(*db);
+		result = sql_mk_tables(*db, schema, schema_len);
 
 		// [Claude] a new database records the schema version it was made with
 		if(result == SQLITE_OK)
@@ -91,6 +97,20 @@ int sql_db_open(sqlite3 **db, const char *filename) {
 	}
 
 	return result;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A TG (or project) database, db/sapling.sql
+int sql_db_open(sqlite3 **db, const char *filename) {
+
+	return db_open(db, filename, sapling_sql, sapling_sql_len);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A build's types.db, db/types.sql
+int sql_types_db_open(sqlite3 **db, const char *filename) {
+
+	return db_open(db, filename, types_sql, types_sql_len);
 }
 
 /////////////////////////////////
@@ -151,7 +171,7 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->tu_find,
 		"SELECT id, args_hash FROM \"translation_units\" WHERE file_id = ?;");
 	result |= prepare(db, &sql->tu_insert,
-		"INSERT INTO \"translation_units\" (file_id, args_hash) VALUES (?,?);");
+		"INSERT INTO \"translation_units\" (file_id, args_hash, translation_group_id) VALUES (?,?,?);");	// [Claude] 0.9.0 TG
 	result |= prepare(db, &sql->tu_files_find,
 		"SELECT f.id, f.name, f.hash, f.version, t.version FROM \"tu_files\" t JOIN \"files\" f ON f.id = t.file_id "
 		"WHERE t.tu_id = ?;");
@@ -161,37 +181,85 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 		"INSERT INTO \"skipped_ranges\" (tu_id, file_id, begin_line, begin_col, end_line, end_col) VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->node_insert,
 		"INSERT INTO \"trees\" (id, e_node_kind, op_a, op_b, op_c, bound_right, depth, "
-		"file_id, begin_line, begin_col, end_line, end_col, flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?);");
+		"file_id, begin_line, begin_col, end_line, end_col, flags, dtype_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?);");
+	// [Claude] 0.9.0 step 6.2 literals, one row per distinct value: numeric, string, raw
+	result |= prepare(db, &sql->lit_find[0], "SELECT id FROM \"numeric_literals\" WHERE value = ?;");
+	result |= prepare(db, &sql->lit_insert[0], "INSERT INTO \"numeric_literals\" (value) VALUES (?);");
+	result |= prepare(db, &sql->lit_find[1], "SELECT id FROM \"string_literals\" WHERE value = ?;");
+	result |= prepare(db, &sql->lit_insert[1], "INSERT INTO \"string_literals\" (value) VALUES (?);");
+	result |= prepare(db, &sql->lit_find[2], "SELECT id FROM \"raw_literals\" WHERE value = ?;");
+	result |= prepare(db, &sql->lit_insert[2], "INSERT INTO \"raw_literals\" (value) VALUES (?);");
+	// [Claude] 0.9.0 step 6.3 references
+	result |= prepare(db, &sql->builtin_find,
+		"SELECT id FROM \"functions\" WHERE flags & 4 AND name = ? AND prototype_id IS ? LIMIT 1;");
+	result |= prepare(db, &sql->named_of_dtype,
+		"SELECT p_definition_id FROM \"derived_types\" WHERE id = ? AND root_type_id IN (?, ?) AND p_definition_id != 0 "
+		"AND length(type_chain) = 0;");
+	result |= prepare(db, &sql->enum_const_find,
+		"SELECT id FROM \"enum_constants\" WHERE enum_id = ? AND identifier = ?;");
+	result |= prepare(db, &sql->ref_set, "UPDATE \"trees\" SET op_a = ? WHERE id = ?;");
+	result |= prepare(db, &sql->member_set, "UPDATE \"trees\" SET op_b = ?, op_c = ? WHERE id = ?;");
+	// [Claude] 0.9.0 Redwood's functions; tu_id, scope_id NULL in entity space
 	result |= prepare(db, &sql->function_insert,
-		"INSERT INTO \"functions\" (tu_id, symbol_id, tree_id, file_id, begin_line, begin_col, end_line, end_col) "
-		"VALUES (?,?,?,?,?,?,?,?);");
-	result |= prepare(db, &sql->function_find,
-		"SELECT f.id FROM \"functions\" f JOIN \"symbols\" s ON s.id = f.symbol_id WHERE s.usr = ? AND f.file_id = ?;");
-	result |= prepare(db, &sql->symbol_find,
-		"SELECT id FROM \"symbols\" WHERE usr = ?;");
-	result |= prepare(db, &sql->symbol_insert,
-		"INSERT INTO \"symbols\" (e_symbol_kind, usr, name) VALUES (?,?,?);");
-	result |= prepare(db, &sql->tu_function_insert,
-		"INSERT OR IGNORE INTO \"tu_functions\" (tu_id, function_id) VALUES (?,?);");
-	result |= prepare(db, &sql->function_set_blocks,
-		"UPDATE \"functions\" SET entry_block_id = ?, exit_block_id = ? WHERE id = ?;");
+		"INSERT INTO \"functions\" (tu_id, prototype_id, name, scope_id, flags, tree_id) VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->block_insert,
 		"INSERT INTO \"basic_blocks\" (function_id, e_block_kind, branch_depth, loop_depth, first_node_id, last_node_id) "
 		"VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->edge_insert,
 		"INSERT OR IGNORE INTO \"cfg_edges\" (function_id, flags, origin_id, dest_id) VALUES (?,?,?,?);");
-	result |= prepare(db, &sql->call_insert,
-		"INSERT INTO \"calls\" (node_id, caller_id, callee_id) VALUES (?,?,?);");
-	// [Claude] SRG
-	result |= prepare(db, &sql->occurrence_insert,
-		"INSERT OR IGNORE INTO \"sym_locations\" (symbol_id, file_id, line, col) VALUES (?,?,?,?);");
-	result |= prepare(db, &sql->occurrence_find,
-		"SELECT id FROM \"sym_locations\" WHERE file_id = ? AND line = ? AND col = ? AND symbol_id = ?;");
-	result |= prepare(db, &sql->srg_edge_insert,
-		"INSERT OR IGNORE INTO \"srg_edges\" (occ_a_id, occ_b_id, reltype_id, arg_pos) VALUES (?,?,?,?);");
-	// a symbol's scope is set by the first occurrence that knows it
-	result |= prepare(db, &sql->symbol_scope_set,
-		"UPDATE \"symbols\" SET e_symbol_scope = ?, param_pos = ? WHERE id = ? AND e_symbol_scope = 0;");
+	// [Claude] 0.9.0 entities
+	result |= prepare(db, &sql->body_find,
+		"SELECT function_id FROM \"function_bodies\" WHERE hash = ?;");
+	result |= prepare(db, &sql->body_insert,
+		"INSERT INTO \"function_bodies\" (hash, function_id) VALUES (?,?);");
+	result |= prepare(db, &sql->param_insert,
+		"INSERT INTO \"func_params\" (func_id, param_idx, dtype_id, identifier) VALUES (?,?,?,?);");
+	result |= prepare(db, &sql->scope_find,
+		"SELECT id FROM \"scopes\" WHERE parent_id IS ?1 AND e_scope_type = ?2 AND bind_id IS ?3;");
+	result |= prepare(db, &sql->scope_insert,
+		"INSERT INTO \"scopes\" (parent_id, e_scope_type, bind_id) VALUES (?,?,?);");
+	result |= prepare(db, &sql->proto_of_dtype,
+		"SELECT p_definition_id FROM \"derived_types\" WHERE id = ? AND root_type_id = 26;");
+	// [Claude] 0.9.0 stage 2
+	result |= prepare(db, &sql->loc_find,
+		"SELECT id FROM \"source_locations\" WHERE file_id = ? AND line = ? AND col = ?;");
+	result |= prepare(db, &sql->loc_insert,
+		"INSERT INTO \"source_locations\" (file_id, line, col) VALUES (?,?,?);");
+	result |= prepare(db, &sql->decl_insert,
+		"INSERT INTO \"declarations\" (e_decl_kind, definition_id, scope_id, src_loc_id, src_range_end) VALUES (?,?,?,?,?);");
+	result |= prepare(db, &sql->decl_set_definition,
+		"UPDATE \"declarations\" SET definition_id = ? WHERE id = ?;");
+	result |= prepare(db, &sql->function_set_declaration,
+		"UPDATE \"functions\" SET declaration_id = ? WHERE id = ?;");
+	result |= prepare(db, &sql->var_insert,
+		"INSERT INTO \"variables\" (declaration_id, dtype_id, scope_id, identifier, bind_id, e_store_class, initializer_id) "
+		"VALUES (?,?,?,?,?,?,?);");		// [Claude] 0.9.0 step 6.2 initializer_id
+	// [Claude] 0.9.0 stage 3 symbols and stubs; a stub is found by its symbol, its declaration's location and its type
+	result |= prepare(db, &sql->sym_find,
+		"SELECT id FROM \"symbols\" WHERE name = ? AND version = '' AND scope_id = ?;");
+	result |= prepare(db, &sql->sym_insert,
+		"INSERT INTO \"symbols\" (name, scope_id, p_entity_id, e_type_id, e_bind_id, e_visibility_id) VALUES (?,?,?,?,?,?);");
+	result |= prepare(db, &sql->function_set_symbol,
+		"UPDATE \"functions\" SET symbol_id = ? WHERE id = ?;");
+	result |= prepare(db, &sql->variable_set_symbol,
+		"UPDATE \"variables\" SET symbol_id = ? WHERE id = ?;");
+	result |= prepare(db, &sql->stub_function_find,
+		"SELECT f.id FROM \"functions\" f JOIN \"declarations\" d ON d.id = f.declaration_id "
+		"WHERE f.tree_id IS NULL AND f.scope_id IS NULL AND f.symbol_id = ?1 AND d.src_loc_id = ?2 AND f.prototype_id IS ?3;");
+	result |= prepare(db, &sql->stub_function_insert,
+		"INSERT INTO \"functions\" (prototype_id, declaration_id, symbol_id, name, flags) VALUES (?,?,?,?,?);");
+	result |= prepare(db, &sql->stub_variable_find,
+		"SELECT v.id FROM \"variables\" v JOIN \"declarations\" d ON d.id = v.declaration_id "
+		"WHERE v.scope_id IS NULL AND v.symbol_id = ?1 AND d.src_loc_id = ?2 AND v.dtype_id = ?3;");
+	// a header static variable's declaration, shared by the TUs that use it: same location, type and name
+	result |= prepare(db, &sql->shared_var_decl_find,
+		"SELECT d.id FROM \"declarations\" d JOIN \"variables\" v ON v.declaration_id = d.id "
+		"WHERE d.e_decl_kind = 8 AND d.scope_id IS NULL AND d.src_loc_id = ? AND v.dtype_id = ? AND v.identifier = ? LIMIT 1;");
+	// [Claude] 0.9.0 step 6.1 the shared declaration of a header function stored per TU: no scope, no definition
+	result |= prepare(db, &sql->shared_func_decl_find,
+		"SELECT d.id FROM \"declarations\" d JOIN \"functions\" f ON f.declaration_id = d.id "
+		"WHERE d.e_decl_kind = 6 AND d.scope_id IS NULL AND d.definition_id IS NULL AND d.src_loc_id = ? "
+		"AND f.prototype_id IS ? AND f.name = ? LIMIT 1;");
 	// [Claude] macros
 	result |= prepare(db, &sql->macro_find,
 		"SELECT id FROM \"macros\" WHERE file_id = ? AND line = ? AND col = ? AND name = ? AND hash = ?;");
@@ -230,27 +298,42 @@ int sql_prepare(sqlite3 *db, struct sql_statements *sql) {
 	result |= prepare(db, &sql->proto_param_insert,
 		"INSERT INTO \"proto_params\" (proto_id, param_idx, dtype_id) VALUES (?,?,?);");
 	result |= prepare(db, &sql->record_find,
-		"SELECT id FROM \"records\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+		"SELECT id FROM \"records\" WHERE hash = ?;");
 	result |= prepare(db, &sql->record_insert,
 		"INSERT INTO \"records\" (tag, file_id, line, col, hash, flags, sizeof) VALUES (?,?,?,?,?,?,?);");
 	result |= prepare(db, &sql->field_insert,
 		"INSERT INTO \"fields\" (record_id, field_idx, identifier, flags, byte_offset, bit_offset, bit_width, dtype_id) "
 		"VALUES (?,?,?,?,?,?,?,?);");
 	result |= prepare(db, &sql->typedef_find,
-		"SELECT id FROM \"typedefs\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+		"SELECT id FROM \"typedefs\" WHERE hash = ?;");
 	result |= prepare(db, &sql->typedef_insert,
 		"INSERT INTO \"typedefs\" (name, file_id, line, col, hash, typedef_chain, canonical_dtype_id) "
 		"VALUES (?,?,?,?,?,x'',0);");
 	result |= prepare(db, &sql->typedef_set,
 		"UPDATE \"typedefs\" SET typedef_chain = ?, canonical_dtype_id = ? WHERE id = ?;");
 	result |= prepare(db, &sql->enum_find,
-		"SELECT id FROM \"enumerations\" WHERE file_id = ? AND line = ? AND col = ? AND hash = ?;");
+		"SELECT id FROM \"enumerations\" WHERE hash = ?;");
 	result |= prepare(db, &sql->enum_insert,
 		"INSERT INTO \"enumerations\" (tag, file_id, line, col, hash, base_type_id) VALUES (?,?,?,?,?,?);");
 	result |= prepare(db, &sql->enum_const_insert,
 		"INSERT INTO \"enum_constants\" (enum_id, identifier, value) VALUES (?,?,?);");
 	result |= prepare(db, &sql->tu_type_insert,
 		"INSERT OR IGNORE INTO \"tu_types\" (tu_id, kind, type_id) VALUES (?,?,?);");
+	// [Claude] 0.9.0 type signatures
+	result |= prepare(db, &sql->sig_insert,
+		"INSERT OR REPLACE INTO \"type_signatures\" (kind, type_id, signature) VALUES (?,?,?);");
+	result |= prepare(db, &sql->sig_find,
+		"SELECT signature FROM \"type_signatures\" WHERE kind = ? AND type_id = ?;");
+
+	// [Claude] 0.9.0 translation groups; a TG of the build is found by v_filepath, one from outside it by cc_name
+	result |= prepare(db, &sql->tg_find,
+		"SELECT id FROM \"translation_groups\" WHERE v_filepath IS ?1 AND cc_name IS ?2;");
+	result |= prepare(db, &sql->tg_insert,
+		"INSERT INTO \"translation_groups\" (e_tg_type, cc_name, so_name, v_filepath) VALUES (?,?,?,?);");
+	result |= prepare(db, &sql->tg_static_insert,
+		"INSERT INTO \"tg_static\" (tg_id, seq, archive_id, whole_archive) VALUES (?,?,?,?);");
+	result |= prepare(db, &sql->tg_needed_insert,
+		"INSERT INTO \"tg_needed\" (tg_id, seq, needed_id) VALUES (?,?,?);");
 
 	return result;
 }
@@ -333,132 +416,35 @@ int sql_tu_is_current(struct collector *coll, long file_id, GBytes *args_hash, l
 }
 
 /////////////////////////////////
-// A definition another TU still defines, handed to that TU
-struct moved_function {
-	long	id;
-	long	file_id;
-	long	tu_id;
-};
-
-/////////////////////////////////
-// A definition no TU defines any more, with the range of its tree
+// A function of the TU's own source file, with the range of its tree
 struct dead_function {
 	long	tree_id;
 	long	bound_right;
-	// [Claude] the function's extent: its occurrences are the ones inside it
-	long		file_id;
-	unsigned int	begin_line, begin_col;
-	unsigned int	end_line, end_col;
 };
 
 /////////////////////////////////
-// Remove a TU: it no longer defines anything; a definition it collected that other TUs still define is
-// handed to one of them along with the TU's skipped ranges for its file, and the rest of its definitions go
-// with their trees, blocks, edges and calls
+// Remove a TU: the functions of its own source file go with their trees, parameters, blocks and edges
+// [Claude] 0.9.0: entity space stays (functions from headers, types): other TUs may use it, and nothing records
+// which do; a header function's skipped ranges and macro uses were the storing TU's and go with it
 int sql_delete_tu(sqlite3 *db, long tu_id) {
 
-	sqlite3_stmt	*kept = NULL, *move_function = NULL, *move_skipped = NULL, *dead = NULL, *drop_tree = NULL;
-	sqlite3_stmt	*drop_srg_edges = NULL, *drop_occurrences = NULL;	// [Claude]
-	sqlite3_stmt	*drop_file_edges = NULL, *drop_file_occurrences = NULL;	// [Claude]
-	sqlite3_stmt	*move_macro_uses = NULL;				// [Claude]
-	GArray		*moved = g_array_new(FALSE, FALSE, sizeof(struct moved_function));
+	sqlite3_stmt	*dead = NULL, *drop_tree = NULL;
 	GArray		*gone  = g_array_new(FALSE, FALSE, sizeof(struct dead_function));
 	char		*text;
 	int		result;
 
-	text = g_strdup_printf("DELETE FROM \"tu_functions\" WHERE tu_id = %ld;", tu_id);
-	result = sql_exec(db, text);
-	g_free(text);
-
-	// [Claude] 0.9.0: the types it saw; the type rows stay
-	text = g_strdup_printf("DELETE FROM \"tu_types\" WHERE tu_id = %ld;", tu_id);
-	result |= sql_exec(db, text);
-	g_free(text);
-
-	result |= prepare(db, &kept,
-		"SELECT f.id, f.file_id, MIN(u.tu_id) FROM \"functions\" f "
-		"JOIN \"tu_functions\" u ON u.function_id = f.id WHERE f.tu_id = ? GROUP BY f.id;");
-	result |= prepare(db, &move_function,
-		"UPDATE \"functions\" SET tu_id = ? WHERE id = ?;");
-	result |= prepare(db, &move_skipped,
-		"UPDATE \"skipped_ranges\" SET tu_id = ?1 WHERE tu_id = ?2 AND file_id = ?3 "
-		"AND NOT EXISTS (SELECT 1 FROM \"skipped_ranges\" s WHERE s.tu_id = ?1 AND s.file_id = ?3);");
-	// [Claude] a file's macro uses go with its definitions, as its skipped ranges do
-	result |= prepare(db, &move_macro_uses,
-		"UPDATE \"macro_uses\" SET tu_id = ?1 WHERE tu_id = ?2 AND file_id = ?3 "
-		"AND NOT EXISTS (SELECT 1 FROM \"macro_uses\" u WHERE u.tu_id = ?1 AND u.file_id = ?3);");
-	// [Claude] extent columns added
-	result |= prepare(db, &dead,
-		"SELECT f.tree_id, t.bound_right, f.file_id, f.begin_line, f.begin_col, f.end_line, f.end_col "
-		"FROM \"functions\" f JOIN \"trees\" t ON t.id = f.tree_id WHERE f.tu_id = ?;");
+	result = prepare(db, &dead,
+		"SELECT f.tree_id, t.bound_right FROM \"functions\" f JOIN \"trees\" t ON t.id = f.tree_id WHERE f.tu_id = ?;");
 	result |= prepare(db, &drop_tree,
 		"DELETE FROM \"trees\" WHERE id BETWEEN ? AND ?;");
-	// [Claude] occurrences inside a function's extent, and their edges: both ends of an edge are in one
-	// expression, so occ_a_id finds them all
-#define IN_EXTENT "file_id = ?1 AND (line > ?2 OR (line = ?2 AND col >= ?3)) AND (line < ?4 OR (line = ?4 AND col < ?5))"
-	result |= prepare(db, &drop_srg_edges,
-		"DELETE FROM \"srg_edges\" WHERE occ_a_id IN (SELECT id FROM \"sym_locations\" WHERE " IN_EXTENT ");");
-	result |= prepare(db, &drop_occurrences,
-		"DELETE FROM \"sym_locations\" WHERE " IN_EXTENT ";");
-#undef IN_EXTENT
-	// [Claude] file-scope occurrences in the TU's own source file: those outside every function's extent (a
-	// header's are shared by the TUs that include it and stay)
-#define FILE_SCOPE "SELECT o.id FROM \"sym_locations\" o WHERE o.file_id = (SELECT file_id FROM \"translation_units\" WHERE id = ?1) " \
-	"AND NOT EXISTS (SELECT 1 FROM \"functions\" f WHERE f.file_id = o.file_id " \
-	"AND (o.line > f.begin_line OR (o.line = f.begin_line AND o.col >= f.begin_col)) " \
-	"AND (o.line < f.end_line OR (o.line = f.end_line AND o.col < f.end_col)))"
-	result |= prepare(db, &drop_file_edges,
-		"DELETE FROM \"srg_edges\" WHERE occ_a_id IN (" FILE_SCOPE ");");
-	result |= prepare(db, &drop_file_occurrences,
-		"DELETE FROM \"sym_locations\" WHERE id IN (" FILE_SCOPE ");");
-#undef FILE_SCOPE
 
-	// read the definitions to move first, then move them: the query reads the rows being updated
-	if(result == SQLITE_OK) {
-		sqlite3_bind_int64(kept, 1, tu_id);
-		while(sqlite3_step(kept) == SQLITE_ROW) {
-			struct moved_function m = {
-				.id	 = sqlite3_column_int64(kept, 0),
-				.file_id = sqlite3_column_int64(kept, 1),
-				.tu_id	 = sqlite3_column_int64(kept, 2)
-			};
-			g_array_append_val(moved, m);
-		}
-
-		for(unsigned int i = 0; i < moved->len && result == SQLITE_OK; i++) {
-			struct moved_function *m = &g_array_index(moved, struct moved_function, i);
-
-			sqlite3_bind_int64(move_function, 1, m->tu_id);
-			sqlite3_bind_int64(move_function, 2, m->id);
-			result = step_done(db, move_function, "a definition to another TU") ? 1 : SQLITE_OK;
-
-			sqlite3_bind_int64(move_skipped, 1, m->tu_id);
-			sqlite3_bind_int64(move_skipped, 2, tu_id);
-			sqlite3_bind_int64(move_skipped, 3, m->file_id);
-			if(step_done(db, move_skipped, "skipped ranges to another TU"))
-				result = 1;
-
-			// [Claude]
-			sqlite3_bind_int64(move_macro_uses, 1, m->tu_id);
-			sqlite3_bind_int64(move_macro_uses, 2, tu_id);
-			sqlite3_bind_int64(move_macro_uses, 3, m->file_id);
-			if(step_done(db, move_macro_uses, "macro uses to another TU"))
-				result = 1;
-		}
-	}
-
-	// what is still the TU's no other TU defines: its trees go by their ranges
+	// read the trees first, then drop them: the query reads the rows being deleted
 	if(result == SQLITE_OK) {
 		sqlite3_bind_int64(dead, 1, tu_id);
 		while(sqlite3_step(dead) == SQLITE_ROW) {
 			struct dead_function d = {
 				.tree_id	= sqlite3_column_int64(dead, 0),
-				.bound_right	= sqlite3_column_int64(dead, 1),
-				.file_id	= sqlite3_column_int64(dead, 2),	// [Claude]
-				.begin_line	= sqlite3_column_int(dead, 3),
-				.begin_col	= sqlite3_column_int(dead, 4),
-				.end_line	= sqlite3_column_int(dead, 5),
-				.end_col	= sqlite3_column_int(dead, 6)
+				.bound_right	= sqlite3_column_int64(dead, 1)
 			};
 			g_array_append_val(gone, d);
 		}
@@ -469,38 +455,11 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 			sqlite3_bind_int64(drop_tree, 1, d->tree_id);
 			sqlite3_bind_int64(drop_tree, 2, d->bound_right);
 			result = step_done(db, drop_tree, "removal of a tree") ? 1 : SQLITE_OK;
-
-			// [Claude] edges first, they are found through the occurrences
-			sqlite3_stmt *drops[2] = { drop_srg_edges, drop_occurrences };
-			for(int j = 0; j < 2 && result == SQLITE_OK; j++) {
-				sqlite3_bind_int64(drops[j], 1, d->file_id);
-				sqlite3_bind_int(drops[j], 2, d->begin_line);
-				sqlite3_bind_int(drops[j], 3, d->begin_col);
-				sqlite3_bind_int(drops[j], 4, d->end_line);
-				sqlite3_bind_int(drops[j], 5, d->end_col);
-				result = step_done(db, drops[j], "removal of SRG rows") ? 1 : SQLITE_OK;
-			}
 		}
 	}
 
-	// [Claude] then the TU's file-scope rows, edges first
-	sqlite3_stmt *file_drops[2] = { drop_file_edges, drop_file_occurrences };
-	for(int j = 0; j < 2 && result == SQLITE_OK; j++) {
-		sqlite3_bind_int64(file_drops[j], 1, tu_id);
-		result = step_done(db, file_drops[j], "removal of file-scope SRG rows") ? 1 : SQLITE_OK;
-	}
-
-	sqlite3_finalize(kept);
-	sqlite3_finalize(move_function);
-	sqlite3_finalize(move_skipped);
 	sqlite3_finalize(dead);
 	sqlite3_finalize(drop_tree);
-	sqlite3_finalize(drop_srg_edges);	// [Claude]
-	sqlite3_finalize(drop_occurrences);	// [Claude]
-	sqlite3_finalize(drop_file_edges);	// [Claude]
-	sqlite3_finalize(drop_file_occurrences);	// [Claude]
-	sqlite3_finalize(move_macro_uses);		// [Claude]
-	g_array_free(moved, TRUE);
 	g_array_free(gone, TRUE);
 
 	if(result != SQLITE_OK) {
@@ -508,17 +467,37 @@ int sql_delete_tu(sqlite3 *db, long tu_id) {
 		return result;
 	}
 
+	// [Claude] 0.9.0 stage 2: the TU's scopes (its own, its functions', their blocks') with the declarations and
+	// variables in them; shared declarations (scope NULL) and source locations stay
 	text = g_strdup_printf(
-		"DELETE FROM \"calls\" WHERE caller_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
+		"CREATE TEMP TABLE IF NOT EXISTS \"dead_scopes\" (id INTEGER PRIMARY KEY);"
+		"DELETE FROM \"dead_scopes\";"
+		"INSERT INTO \"dead_scopes\" (id) WITH RECURSIVE s(id) AS ("
+		"SELECT id FROM \"scopes\" WHERE e_scope_type = 3 AND bind_id = %ld "
+		"UNION SELECT c.id FROM \"scopes\" c JOIN s ON c.parent_id = s.id) SELECT id FROM s;"
+		"DELETE FROM \"declarations\" WHERE scope_id IN (SELECT id FROM \"dead_scopes\");"
+		"DELETE FROM \"symbols\" WHERE scope_id IN (SELECT id FROM \"dead_scopes\");"		// [Claude] 0.9.0 stage 3
+		"DELETE FROM \"variables\" WHERE scope_id IN (SELECT id FROM \"dead_scopes\");"
+		"DELETE FROM \"scopes\" WHERE id IN (SELECT id FROM \"dead_scopes\");",
+		tu_id);
+	result = sql_exec(db, text);
+	g_free(text);
+	if(result != SQLITE_OK)
+		return result;
+
+	text = g_strdup_printf(
+		"DELETE FROM \"tu_types\" WHERE tu_id = %ld;"							// [Claude] 0.9.0
 		"DELETE FROM \"cfg_edges\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
 		"DELETE FROM \"basic_blocks\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
+		"DELETE FROM \"func_params\" WHERE func_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"	// [Claude] 0.9.0
 		"DELETE FROM \"functions\" WHERE tu_id = %ld;"
+		"DELETE FROM \"scopes\" WHERE e_scope_type = 3 AND bind_id = %ld;"				// [Claude] 0.9.0
 		"DELETE FROM \"skipped_ranges\" WHERE tu_id = %ld;"
 		"DELETE FROM \"macro_args\" WHERE use_id IN (SELECT id FROM \"macro_uses\" WHERE tu_id = %ld);"	// [Claude]
 		"DELETE FROM \"macro_uses\" WHERE tu_id = %ld;"							// [Claude]
 		"DELETE FROM \"tu_files\" WHERE tu_id = %ld;"
 		"DELETE FROM \"translation_units\" WHERE id = %ld;",
-		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);
+		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);
 
 	result = sql_exec(db, text);
 	g_free(text);
@@ -558,67 +537,6 @@ static int sql_drop_unused_macros(sqlite3 *db) {
 }
 
 /////////////////////////////////
-// symbols.id of a USR, added when it is new; looked up once per run
-long sql_symbol_id(struct collector *coll, enum symbol_kind kind, const char *usr, const char *name) {
-
-	struct sql_statements	*sql = &coll->sql;
-	gpointer		value;
-	long			id = NONE;
-
-	if(g_hash_table_lookup_extended(coll->symbol_ids, usr, NULL, &value))
-		return GPOINTER_TO_INT(value);
-
-	sqlite3_bind_text(sql->symbol_find, 1, usr, -1, SQLITE_TRANSIENT);
-	if(sqlite3_step(sql->symbol_find) == SQLITE_ROW)
-		id = sqlite3_column_int64(sql->symbol_find, 0);
-	sqlite3_reset(sql->symbol_find);
-
-	if(id == NONE) {
-		sqlite3_bind_int(sql->symbol_insert, 1, kind);
-		sqlite3_bind_text(sql->symbol_insert, 2, usr, -1, SQLITE_TRANSIENT);
-		sqlite3_bind_text(sql->symbol_insert, 3, name ? name : "", -1, SQLITE_TRANSIENT);
-		if(sqlite3_step(sql->symbol_insert) == SQLITE_DONE)
-			id = sqlite3_last_insert_rowid(coll->db);
-		else
-			fprintf(stderr, "sql_symbol_id() - cannot add '%s': %s\n", usr, sqlite3_errmsg(coll->db));
-		sqlite3_reset(sql->symbol_insert);
-	}
-
-	if(id != NONE)
-		g_hash_table_insert(coll->symbol_ids, g_strdup(usr), GINT_TO_POINTER(id));
-
-	return id;
-}
-
-/////////////////////////////////
-// The stored definition with this USR in this file, NONE when there is none
-long sql_find_function(struct collector *coll, const char *usr, long file_id) {
-
-	struct sql_statements	*sql = &coll->sql;
-	long			id = NONE;
-
-	sqlite3_bind_text(sql->function_find, 1, usr, -1, SQLITE_TRANSIENT);
-	sqlite3_bind_int64(sql->function_find, 2, file_id);
-	if(sqlite3_step(sql->function_find) == SQLITE_ROW)
-		id = sqlite3_column_int64(sql->function_find, 0);
-	sqlite3_reset(sql->function_find);
-
-	return id;
-}
-
-/////////////////////////////////
-// Record that the current TU defines a function
-int sql_add_tu_function(struct collector *coll, long function_id) {
-
-	struct sql_statements	*sql = &coll->sql;
-
-	sqlite3_bind_int64(sql->tu_function_insert, 1, coll->tu_id);
-	sqlite3_bind_int64(sql->tu_function_insert, 2, function_id);
-
-	return step_done(coll->db, sql->tu_function_insert, "the function to its TU");
-}
-
-/////////////////////////////////
 long sql_insert_tu(struct collector *coll, long file_id, GBytes *args_hash) {
 
 	struct sql_statements	*sql = &coll->sql;
@@ -628,6 +546,11 @@ long sql_insert_tu(struct collector *coll, long file_id, GBytes *args_hash) {
 
 	sqlite3_bind_int64(sql->tu_insert, 1, file_id);
 	sqlite3_bind_blob(sql->tu_insert, 2, hash, hash_len, SQLITE_TRANSIENT);
+	// [Claude] 0.9.0 the database's TG, NULL without -s/-g
+	if(coll->tg_id != NONE)
+		sqlite3_bind_int64(sql->tu_insert, 3, coll->tg_id);
+	else
+		sqlite3_bind_null(sql->tu_insert, 3);
 	if(sqlite3_step(sql->tu_insert) == SQLITE_DONE)
 		id = sqlite3_last_insert_rowid(coll->db);
 	else
@@ -675,8 +598,11 @@ static int step_done(sqlite3 *db, sqlite3_stmt *stmt, const char *what) {
 }
 
 /////////////////////////////////
-// A collected function: its nodes, the function row, blocks, edges and calls
-int sql_insert_function(struct collector *coll, struct function_data *fd) {
+// A collected function: its nodes, the function row, blocks and edges
+// [Claude] 0.9.0 Redwood's row: tu_id and scope_id NONE in entity space (stored as NULL), flags FN_*, prototype_id
+// NONE when the type is unsupported. Returns the function id, NONE when the row cannot be added or there is no tree
+long sql_insert_function(struct collector *coll, struct function_data *fd, long scope_id, long tu_id, int flags,
+	long prototype_id) {
 
 	struct sql_statements	*sql = &coll->sql;
 	sqlite3			*db = coll->db;
@@ -684,32 +610,36 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 	int			errors = 0;
 
 	if(fd->nodes->len == 0)
-		return 0;
+		return NONE;
 
 	for(unsigned int i = 0; i < fd->nodes->len; i++) {
 		struct node *node = &g_array_index(fd->nodes, struct node, i);
 
 		sqlite3_bind_int64(sql->node_insert, 1, base + i);
 		sqlite3_bind_int(sql->node_insert, 2, node->kind);
-		bind_id(sql->node_insert, 3, base, node->op[0]);
-		bind_id(sql->node_insert, 4, base, node->op[1]);
-		bind_id(sql->node_insert, 5, base, node->op[2]);
+		// [Claude] 0.9.0 step 6.2 an operand that is a row is stored as it is, a node index becomes its id
+		bind_id(sql->node_insert, 3, (node->raw & 1) ? 0 : base, node->op[0]);
+		bind_id(sql->node_insert, 4, (node->raw & 2) ? 0 : base, node->op[1]);
+		bind_id(sql->node_insert, 5, (node->raw & 4) ? 0 : base, node->op[2]);
 		sqlite3_bind_int64(sql->node_insert, 6, base + node->bound_right);
 		sqlite3_bind_int(sql->node_insert, 7, node->depth);
 		bind_extent(sql->node_insert, 8, &node->ext);
 		sqlite3_bind_int(sql->node_insert, 13, node->ext.flags);
+		bind_id(sql->node_insert, 14, 0, node->dtype);		// [Claude] 0.9.0 step 6.2
 		errors += step_done(db, sql->node_insert, "a node");
 	}
 	coll->next_node_id = base + fd->nodes->len;
 
-	sqlite3_bind_int64(sql->function_insert, 1, coll->tu_id);
-	sqlite3_bind_int64(sql->function_insert, 2, sql_symbol_id(coll, SK_function, fd->usr, fd->name));
-	sqlite3_bind_int64(sql->function_insert, 3, base);
-	bind_extent(sql->function_insert, 4, &fd->ext);
+	// [Claude] 0.9.0
+	bind_id(sql->function_insert, 1, 0, tu_id);
+	bind_id(sql->function_insert, 2, 0, prototype_id);
+	sqlite3_bind_text(sql->function_insert, 3, fd->name, -1, SQLITE_TRANSIENT);
+	bind_id(sql->function_insert, 4, 0, scope_id);
+	sqlite3_bind_int(sql->function_insert, 5, flags);
+	sqlite3_bind_int64(sql->function_insert, 6, base);
 	if(step_done(db, sql->function_insert, "the function"))
-		return 1;
+		return NONE;
 	long function_id = sqlite3_last_insert_rowid(db);
-	errors += sql_add_tu_function(coll, function_id);
 
 	// the TU keeps its skipped ranges for the files it stores definitions from
 	g_hash_table_add(coll->collected_files, GINT_TO_POINTER(fd->ext.file_id));
@@ -730,11 +660,6 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		block_ids[i] = sqlite3_last_insert_rowid(db);
 	}
 
-	sqlite3_bind_int64(sql->function_set_blocks, 1, block_ids[fd->entry]);
-	sqlite3_bind_int64(sql->function_set_blocks, 2, block_ids[fd->exit]);
-	sqlite3_bind_int64(sql->function_set_blocks, 3, function_id);
-	errors += step_done(db, sql->function_set_blocks, "the entry and exit blocks");
-
 	for(unsigned int i = 0; i < fd->edges->len; i++) {
 		struct edge *edge = &g_array_index(fd->edges, struct edge, i);
 
@@ -745,90 +670,337 @@ int sql_insert_function(struct collector *coll, struct function_data *fd) {
 		errors += step_done(db, sql->edge_insert, "an edge");
 	}
 
-	for(unsigned int i = 0; i < fd->calls->len; i++) {
-		struct call_site *call = &g_array_index(fd->calls, struct call_site, i);
+	if(errors)
+		fprintf(stderr, "sql_insert_function() - %s: %d rows not added\n", fd->name, errors);
 
-		if(call->block == NONE)
-			continue;
-
-		sqlite3_bind_int64(sql->call_insert, 1, base + call->node);
-		sqlite3_bind_int64(sql->call_insert, 2, function_id);
-		if(call->usr)
-			sqlite3_bind_int64(sql->call_insert, 3, sql_symbol_id(coll, call->kind, call->usr, call->name));
-		else
-			sqlite3_bind_null(sql->call_insert, 3);
-		errors += step_done(db, sql->call_insert, "a call");
-	}
-
-	errors += sql_insert_srg(coll, fd->occurrences, fd->srg_edges);		// [Claude]
-
-	return errors;
+	return function_id;
 }
 
 /////////////////////////////////
-// [Claude] Occurrences (struct occurrence) and SRG edges (struct srg_edge, indexes into occurrences) of a
-// function or a file-scope declaration; returns the number of errors
-int sql_insert_srg(struct collector *coll, GArray *occurrences, GArray *srg_edges) {
+// [Claude] 0.9.0 The entity-space function with this body hash, NONE when it isn't stored yet
+long sql_find_body(struct collector *coll, const void *hash, int hash_len) {
 
-	struct sql_statements	*sql = &coll->sql;
-	sqlite3			*db = coll->db;
-	int			errors = 0;
+	sqlite3_bind_blob(coll->sql.body_find, 1, hash, hash_len, SQLITE_TRANSIENT);
 
-	// occurrence ids come from the database; one already there (a macro body naming the symbol more than
-	// once, a header's file-scope declaration another TU stored) is reused
-	long *occ_ids = g_new(long, occurrences->len + 1);
-	for(unsigned int i = 0; i < occurrences->len; i++) {
-		struct occurrence *occ = &g_array_index(occurrences, struct occurrence, i);
-		long symbol_id = sql_symbol_id(coll, occ->kind, occ->usr, occ->name);
+	return step_find(coll->sql.body_find);
+}
 
-		occ_ids[i] = NONE;
+/////////////////////////////////
+// [Claude] 0.9.0 Record an entity-space function's body hash
+int sql_insert_body(struct collector *coll, const void *hash, int hash_len, long function_id) {
 
-		sqlite3_bind_int(sql->symbol_scope_set, 1, occ->scope);
-		sqlite3_bind_int(sql->symbol_scope_set, 2, occ->param_pos);
-		sqlite3_bind_int64(sql->symbol_scope_set, 3, symbol_id);
-		errors += step_done(db, sql->symbol_scope_set, "a symbol's scope");
+	sqlite3_bind_blob(coll->sql.body_insert, 1, hash, hash_len, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(coll->sql.body_insert, 2, function_id);
 
-		sqlite3_bind_int64(sql->occurrence_insert, 1, symbol_id);
-		sqlite3_bind_int64(sql->occurrence_insert, 2, occ->file_id);
-		sqlite3_bind_int(sql->occurrence_insert, 3, occ->line);
-		sqlite3_bind_int(sql->occurrence_insert, 4, occ->col);
-		if(step_done(db, sql->occurrence_insert, "an occurrence")) {
-			errors++;
-			continue;
-		}
+	return step_done(coll->db, coll->sql.body_insert, "a function body");
+}
 
-		if(sqlite3_changes(db)) {
-			occ_ids[i] = sqlite3_last_insert_rowid(db);
-			continue;
-		}
+/////////////////////////////////
+// [Claude] 0.9.0 A parameter of a stored function: position from 0, its derived type, its name (NULL for none)
+int sql_insert_param(struct collector *coll, long func_id, int idx, long dtype_id, const char *identifier) {
 
-		sqlite3_bind_int64(sql->occurrence_find, 1, occ->file_id);
-		sqlite3_bind_int(sql->occurrence_find, 2, occ->line);
-		sqlite3_bind_int(sql->occurrence_find, 3, occ->col);
-		sqlite3_bind_int64(sql->occurrence_find, 4, symbol_id);
-		if(sqlite3_step(sql->occurrence_find) == SQLITE_ROW)
-			occ_ids[i] = sqlite3_column_int64(sql->occurrence_find, 0);
-		sqlite3_reset(sql->occurrence_find);
+	sqlite3_stmt *stmt = coll->sql.param_insert;
+
+	sqlite3_bind_int64(stmt, 1, func_id);
+	sqlite3_bind_int(stmt,   2, idx);
+	sqlite3_bind_int64(stmt, 3, dtype_id);
+	bind_text_or_null(stmt,  4, identifier);
+
+	return step_done(coll->db, stmt, "a parameter");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A scope, found or added: its parent (NONE for none), scope_types id, and what it binds to (NONE
+// for nothing). NONE when it cannot be added
+long sql_scope(struct collector *coll, long parent_id, int type, long bind_id_) {
+
+	struct sql_statements *sql = &coll->sql;
+	long id;
+
+	bind_id(sql->scope_find, 1, 0, parent_id);
+	sqlite3_bind_int(sql->scope_find, 2, type);
+	bind_id(sql->scope_find, 3, 0, bind_id_);
+	if((id = step_find(sql->scope_find)) != NONE)
+		return id;
+
+	bind_id(sql->scope_insert, 1, 0, parent_id);
+	sqlite3_bind_int(sql->scope_insert, 2, type);
+	bind_id(sql->scope_insert, 3, 0, bind_id_);
+
+	return step_insert(coll->db, sql->scope_insert, "a scope");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A source_locations id, found or added; NONE when it cannot be added
+long sql_location(struct collector *coll, long file_id, unsigned int line, unsigned int col) {
+
+	struct sql_statements *sql = &coll->sql;
+	long id;
+
+	sqlite3_bind_int64(sql->loc_find, 1, file_id);
+	sqlite3_bind_int(sql->loc_find, 2, line);
+	sqlite3_bind_int(sql->loc_find, 3, col);
+	if((id = step_find(sql->loc_find)) != NONE)
+		return id;
+
+	sqlite3_bind_int64(sql->loc_insert, 1, file_id);
+	sqlite3_bind_int(sql->loc_insert, 2, line);
+	sqlite3_bind_int(sql->loc_insert, 3, col);
+
+	return step_insert(coll->db, sql->loc_insert, "a source location");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A declaration: declaration_kinds id, definition (NONE for none yet), scope (NONE in entity space),
+// its location and the end of its extent (NONE for none)
+long sql_insert_declaration(struct collector *coll, int kind, long definition_id, long scope_id, long loc_id, long end_id) {
+
+	sqlite3_stmt *stmt = coll->sql.decl_insert;
+
+	sqlite3_bind_int(stmt, 1, kind);
+	bind_id(stmt, 2, 0, definition_id);
+	bind_id(stmt, 3, 0, scope_id);
+	sqlite3_bind_int64(stmt, 4, loc_id);
+	bind_id(stmt, 5, 0, end_id);
+
+	return step_insert(coll->db, stmt, "a declaration");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 Point a declaration at the row it declares, once that row exists
+int sql_set_declaration_definition(struct collector *coll, long decl_id, long definition_id) {
+
+	sqlite3_bind_int64(coll->sql.decl_set_definition, 1, definition_id);
+	sqlite3_bind_int64(coll->sql.decl_set_definition, 2, decl_id);
+
+	return step_done(coll->db, coll->sql.decl_set_definition, "a declaration's definition");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A function's declaration
+int sql_set_function_declaration(struct collector *coll, long function_id, long decl_id) {
+
+	sqlite3_bind_int64(coll->sql.function_set_declaration, 1, decl_id);
+	sqlite3_bind_int64(coll->sql.function_set_declaration, 2, function_id);
+
+	return step_done(coll->db, coll->sql.function_set_declaration, "a function's declaration");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A variable: its declaration, type, scope, name, binding block node (0 when not bound to a block)
+// and e_store_class. NONE when it cannot be added
+// [Claude] 0.9.0 step 6.2 init_id: the initializer's tree node id, NONE for none
+long sql_insert_variable(struct collector *coll, long decl_id, long dtype_id, long scope_id, const char *identifier,
+	long bind, int store_class, long init_id) {
+
+	sqlite3_stmt *stmt = coll->sql.var_insert;
+
+	sqlite3_bind_int64(stmt, 1, decl_id);
+	sqlite3_bind_int64(stmt, 2, dtype_id);
+	bind_id(stmt, 3, 0, scope_id);				// [Claude] 0.9.0 stage 3: NONE (NULL) for a stub
+	sqlite3_bind_text(stmt, 4, identifier, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(stmt, 5, bind);
+	sqlite3_bind_int(stmt, 6, store_class);
+	bind_id(stmt, 7, 0, init_id);		// [Claude] 0.9.0 step 6.2
+
+	return step_insert(coll->db, stmt, "a variable");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.3 The record ('R') or enumeration ('E') a derived type names directly (no pointer or array
+// between), NONE when it names none
+long sql_named_of_dtype(struct collector *coll, long dtype_id, int kind) {
+
+	sqlite3_stmt *stmt = coll->sql.named_of_dtype;
+
+	sqlite3_bind_int64(stmt, 1, dtype_id);
+	sqlite3_bind_int(stmt, 2, kind == 'R' ? 23 : 25);
+	sqlite3_bind_int(stmt, 3, kind == 'R' ? 24 : 25);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.3 An enumeration's constant by name, NONE when it has none of that name
+long sql_enum_constant(struct collector *coll, long enum_id, const char *name) {
+
+	sqlite3_stmt *stmt = coll->sql.enum_const_find;
+
+	sqlite3_bind_int64(stmt, 1, enum_id);
+	sqlite3_bind_text(stmt, 2, name, -1, SQLITE_TRANSIENT);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.3 A tree node's reference: member 0, op_a = a; member 1, op_b = a and op_c = b. NONE
+// leaves it NULL
+void sql_set_reference(struct collector *coll, long node, int member, long a, long b) {
+
+	sqlite3_stmt *stmt = member ? coll->sql.member_set : coll->sql.ref_set;
+
+	if(a == NONE)
+		return;
+
+	sqlite3_bind_int64(stmt, 1, a);
+	if(member) {
+		sqlite3_bind_int64(stmt, 2, b);
+		sqlite3_bind_int64(stmt, 3, node);
+	}
+	else
+		sqlite3_bind_int64(stmt, 2, node);
+
+	if(sqlite3_step(stmt) != SQLITE_DONE)
+		fprintf(stderr, "sql_set_reference() - cannot set node %ld: %s\n", node, sqlite3_errmsg(coll->db));
+	sqlite3_reset(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.2 A literal's row, found or added: table 0 numeric_literals (value), 1 string_literals (text),
+// 2 raw_literals (text's len bytes). NONE when it cannot be added
+long sql_literal(struct collector *coll, int table, long long value, const char *text, int len) {
+
+	sqlite3_stmt	*find = coll->sql.lit_find[table];
+	sqlite3_stmt	*insert = coll->sql.lit_insert[table];
+	long		id;
+
+	for(int pass = 0; pass < 2; pass++) {
+		sqlite3_stmt *stmt = pass ? insert : find;
+
+		if(table == 0)
+			sqlite3_bind_int64(stmt, 1, value);
+		else if(table == 1)
+			sqlite3_bind_text(stmt, 1, text ? text : "", -1, SQLITE_TRANSIENT);
+		else
+			sqlite3_bind_blob(stmt, 1, text ? text : "", len, SQLITE_TRANSIENT);
+
+		if(!pass && (id = step_find(stmt)) != NONE)
+			return id;
 	}
 
-	// adirectional: stored once, lower occurrence id first; an edge collapsed onto one occurrence is dropped
-	for(unsigned int i = 0; i < srg_edges->len; i++) {
-		struct srg_edge *edge = &g_array_index(srg_edges, struct srg_edge, i);
-		long a = occ_ids[edge->a];
-		long b = occ_ids[edge->b];
+	return step_insert(coll->db, insert, "a literal");
+}
 
-		if(a == NONE || b == NONE || a == b)
-			continue;
+/////////////////////////////////
+// [Claude] 0.9.0 stage 3 A symbol, found or added by its link name in a scope (version ''): p_entity_id NONE for an
+// undefined one, e_sym_type, e_sym_binding and e_sym_visibility ids. NONE when it cannot be added
+long sql_symbol(struct collector *coll, const char *name, long scope_id, long entity_id, int type, int bind, int visibility) {
 
-		sqlite3_bind_int64(sql->srg_edge_insert, 1, a < b ? a : b);
-		sqlite3_bind_int64(sql->srg_edge_insert, 2, a < b ? b : a);
-		sqlite3_bind_int(sql->srg_edge_insert, 3, edge->kind);
-		sqlite3_bind_int(sql->srg_edge_insert, 4, edge->arg_pos);
-		errors += step_done(db, sql->srg_edge_insert, "an SRG edge");
-	}
-	g_free(occ_ids);
+	struct sql_statements *sql = &coll->sql;
+	long id;
 
-	return errors;
+	sqlite3_bind_text(sql->sym_find, 1, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(sql->sym_find, 2, scope_id);
+	if((id = step_find(sql->sym_find)) != NONE)
+		return id;
+
+	sqlite3_bind_text(sql->sym_insert, 1, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(sql->sym_insert, 2, scope_id);
+	bind_id(sql->sym_insert, 3, 0, entity_id);
+	sqlite3_bind_int(sql->sym_insert, 4, type);
+	sqlite3_bind_int(sql->sym_insert, 5, bind);
+	sqlite3_bind_int(sql->sym_insert, 6, visibility);
+
+	return step_insert(coll->db, sql->sym_insert, "a symbol");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 stage 3 An entity's symbol: decl_kind DK_function sets functions.symbol_id, else variables'
+int sql_set_entity_symbol(struct collector *coll, int decl_kind, long entity_id, long symbol_id) {
+
+	sqlite3_stmt *stmt = decl_kind == DK_function ? coll->sql.function_set_symbol : coll->sql.variable_set_symbol;
+
+	sqlite3_bind_int64(stmt, 1, symbol_id);
+	sqlite3_bind_int64(stmt, 2, entity_id);
+
+	return step_done(coll->db, stmt, "an entity's symbol");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 stage 3 A stored stub: decl_kind DK_function or DK_variable, its symbol, its declaration's location,
+// and its type (prototypes id for a function, NONE when unsupported; derived_types id for a variable)
+long sql_find_stub(struct collector *coll, int decl_kind, long symbol_id, long loc_id, long type_id) {
+
+	sqlite3_stmt *stmt = decl_kind == DK_function ? coll->sql.stub_function_find : coll->sql.stub_variable_find;
+
+	sqlite3_bind_int64(stmt, 1, symbol_id);
+	sqlite3_bind_int64(stmt, 2, loc_id);
+	bind_id(stmt, 3, 0, type_id);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 stage 3 A function stub: no scope, no tree
+long sql_insert_stub_function(struct collector *coll, long prototype_id, long decl_id, long symbol_id, const char *name,
+	int flags) {
+
+	sqlite3_stmt *stmt = coll->sql.stub_function_insert;
+
+	bind_id(stmt, 1, 0, prototype_id);
+	bind_id(stmt, 2, 0, decl_id);		// [Claude] 0.9.0 step 6.3 NONE (NULL) for a builtin
+	bind_id(stmt, 3, 0, symbol_id);
+	sqlite3_bind_text(stmt, 4, name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt, 5, flags);
+
+	return step_insert(coll->db, stmt, "a function stub");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.3 A builtin's row by name and prototype (NONE for none), NONE when not stored yet
+long sql_find_builtin(struct collector *coll, const char *name, long prototype_id) {
+
+	sqlite3_stmt *stmt = coll->sql.builtin_find;
+
+	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+	if(prototype_id == NONE)
+		sqlite3_bind_null(stmt, 2);
+	else
+		sqlite3_bind_int64(stmt, 2, prototype_id);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A header static variable's shared declaration another TU stored: same location, type and name
+long sql_find_shared_var_decl(struct collector *coll, long loc_id, long dtype_id, const char *identifier) {
+
+	sqlite3_stmt *stmt = coll->sql.shared_var_decl_find;
+
+	sqlite3_bind_int64(stmt, 1, loc_id);
+	sqlite3_bind_int64(stmt, 2, dtype_id);
+	sqlite3_bind_text(stmt, 3, identifier, -1, SQLITE_TRANSIENT);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 step 6.1 The shared declaration (no scope, no definition) of a header function stored per TU, by
+// its location, prototype (NONE for none) and name; NONE when no TU stored one yet
+long sql_find_shared_func_decl(struct collector *coll, long loc_id, long prototype_id, const char *name) {
+
+	sqlite3_stmt *stmt = coll->sql.shared_func_decl_find;
+
+	sqlite3_bind_int64(stmt, 1, loc_id);
+	if(prototype_id == NONE)
+		sqlite3_bind_null(stmt, 2);
+	else
+		sqlite3_bind_int64(stmt, 2, prototype_id);
+	sqlite3_bind_text(stmt, 3, name, -1, SQLITE_TRANSIENT);
+
+	return step_find(stmt);
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 The prototypes id of a function's derived type (root 26), NONE for another or no type
+long sql_prototype_of(struct collector *coll, long dtype_id) {
+
+	if(dtype_id <= 0)
+		return NONE;
+
+	sqlite3_bind_int64(coll->sql.proto_of_dtype, 1, dtype_id);
+
+	return step_find(coll->sql.proto_of_dtype);
 }
 
 /////////////////////////////////
@@ -972,6 +1144,16 @@ static long step_find(sqlite3_stmt *stmt) {
 }
 
 /////////////////////////////////
+// [Claude] 0.9.0 A text parameter, NULL for a NULL string
+static void bind_text_or_null(sqlite3_stmt *stmt, int col, const char *text) {
+
+	if(text)
+		sqlite3_bind_text(stmt, col, text, -1, SQLITE_TRANSIENT);
+	else
+		sqlite3_bind_null(stmt, col);
+}
+
+/////////////////////////////////
 // An insert's new row id, NONE when it fails
 static long step_insert(sqlite3 *db, sqlite3_stmt *stmt, const char *what) {
 
@@ -1059,17 +1241,14 @@ long sql_prototype(struct collector *coll, const uint32_t *list, int n, int vari
 }
 
 /////////////////////////////////
-// A record, typedef or enum by location and content hash; kind is 'R', 'T' or 'E'
-long sql_find_named(struct collector *coll, int kind, long file_id, unsigned int line, unsigned int col,
-		const void *hash, int hash_len) {
+// A record, typedef or enum by content hash; kind is 'R', 'T' or 'E'
+// [Claude] 0.9.0 step 6.2 not by location as well: name and content are the type
+long sql_find_named(struct collector *coll, int kind, const void *hash, int hash_len) {
 
 	struct sql_statements	*sql = &coll->sql;
 	sqlite3_stmt		*stmt = kind == 'R' ? sql->record_find : kind == 'T' ? sql->typedef_find : sql->enum_find;
 
-	sqlite3_bind_int64(stmt, 1, file_id);
-	sqlite3_bind_int(stmt,   2, line);
-	sqlite3_bind_int(stmt,   3, col);
-	sqlite3_bind_blob(stmt,  4, hash, hash_len, SQLITE_TRANSIENT);
+	sqlite3_bind_blob(stmt,  1, hash, hash_len, SQLITE_TRANSIENT);
 
 	return step_find(stmt);
 }
@@ -1190,4 +1369,316 @@ int sql_insert_tu_type(struct collector *coll, int kind, long type_id) {
 	sqlite3_bind_int64(stmt, 3, type_id);
 
 	return step_done(coll->db, stmt, "a TU's type");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A type row's signature; kind is the table's, by root_types id (0 derived_types)
+int sql_insert_type_signature(struct collector *coll, int kind, long type_id, int64_t signature) {
+
+	sqlite3_stmt *stmt = coll->sql.sig_insert;
+
+	sqlite3_bind_int(stmt,   1, kind);
+	sqlite3_bind_int64(stmt, 2, type_id);
+	sqlite3_bind_int64(stmt, 3, signature);
+
+	return step_done(coll->db, stmt, "a type signature");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A type row's signature, 0 when it has none
+int64_t sql_type_signature(struct collector *coll, int kind, long type_id) {
+
+	sqlite3_stmt	*stmt = coll->sql.sig_find;
+	int64_t		signature = 0;
+
+	sqlite3_bind_int(stmt,   1, kind);
+	sqlite3_bind_int64(stmt, 2, type_id);
+	if(sqlite3_step(stmt) == SQLITE_ROW)
+		signature = sqlite3_column_int64(stmt, 0);
+	sqlite3_reset(stmt);
+
+	return signature;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 The TG the database holds, meta translation_group: recorded by the first run, and every later
+// run must name the same TG. 0 when it does, 1 otherwise
+int sql_meta_tg(struct collector *coll, const char *path) {
+
+	sqlite3_stmt	*stmt;
+	int		result = 1;
+
+	if(sqlite3_prepare_v2(coll->db, "SELECT value FROM \"meta\" WHERE key = 'translation_group';", -1, &stmt, NULL) != SQLITE_OK) {
+		fprintf(stderr, "sql_meta_tg() - %s\n", sqlite3_errmsg(coll->db));
+		return 1;
+	}
+
+	if(sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *have = (const char *) sqlite3_column_text(stmt, 0);
+
+		if(have && strcmp(have, path) == 0)
+			result = 0;
+		else
+			fprintf(stderr, "sql_meta_tg() - the database holds TG '%s', not '%s'\n", have ? have : "(null)", path);
+		sqlite3_finalize(stmt);
+
+		return result;
+	}
+	sqlite3_finalize(stmt);
+
+	if(sqlite3_prepare_v2(coll->db, "INSERT INTO \"meta\" (key, value) VALUES ('translation_group', ?);", -1, &stmt, NULL) != SQLITE_OK) {
+		fprintf(stderr, "sql_meta_tg() - %s\n", sqlite3_errmsg(coll->db));
+		return 1;
+	}
+	sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+	result = (sqlite3_step(stmt) == SQLITE_DONE) ? 0 : 1;
+	if(result)
+		fprintf(stderr, "sql_meta_tg() - %s\n", sqlite3_errmsg(coll->db));
+	sqlite3_finalize(stmt);
+
+	return result;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A translation_groups row, found or inserted: a TG of the build by v_filepath (cc_name NULL),
+// a library from outside it by cc_name (v_filepath NULL). An existing row is kept as it is
+long sql_tg_row(struct collector *coll, const char *type, const char *cc_name, const char *so_name, const char *v_filepath) {
+
+	struct sql_statements	*sql = &coll->sql;
+	long			id;
+
+	bind_text_or_null(sql->tg_find, 1, v_filepath);
+	bind_text_or_null(sql->tg_find, 2, cc_name);
+	if((id = step_find(sql->tg_find)) != NONE)
+		return id;
+
+	sqlite3_bind_text(sql->tg_insert, 1, type, -1, SQLITE_TRANSIENT);
+	bind_text_or_null(sql->tg_insert, 2, cc_name);
+	bind_text_or_null(sql->tg_insert, 3, so_name);
+	bind_text_or_null(sql->tg_insert, 4, v_filepath);
+
+	return step_insert(coll->db, sql->tg_insert, "a translation group");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 Drop a TG's static and needed rows, before they are written again
+int sql_clear_tg_links(struct collector *coll, long tg_id) {
+
+	char text[160];
+
+	snprintf(text, sizeof(text),
+		"DELETE FROM \"tg_static\" WHERE tg_id = %ld; DELETE FROM \"tg_needed\" WHERE tg_id = %ld;", tg_id, tg_id);
+
+	return sql_exec(coll->db, text) != SQLITE_OK;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A static archive the TG links, at link position seq
+int sql_insert_tg_static(struct collector *coll, long tg_id, int seq, long archive_id, int whole_archive) {
+
+	sqlite3_stmt *stmt = coll->sql.tg_static_insert;
+
+	sqlite3_bind_int64(stmt, 1, tg_id);
+	sqlite3_bind_int(stmt,   2, seq);
+	sqlite3_bind_int64(stmt, 3, archive_id);
+	sqlite3_bind_int(stmt,   4, whole_archive);
+
+	return step_done(coll->db, stmt, "a static archive of a TG");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A shared library the TG needs (DT_NEEDED), at link position seq
+int sql_insert_tg_needed(struct collector *coll, long tg_id, int seq, long needed_id) {
+
+	sqlite3_stmt *stmt = coll->sql.tg_needed_insert;
+
+	sqlite3_bind_int64(stmt, 1, tg_id);
+	sqlite3_bind_int(stmt,   2, seq);
+	sqlite3_bind_int64(stmt, 3, needed_id);
+
+	return step_done(coll->db, stmt, "a needed library of a TG");
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A composition signature from types.db (db): the first 8 bytes of the SHA1, big-endian (sig_done,
+// types.c), over distinct type signatures in ascending order, each as 8 bytes big-endian; those of one TG
+// (tg_id), or of the whole build (tg_id NONE). 0 on success, the signature in *sig
+static int composition_signature(sqlite3 *db, long tg_id, int64_t *sig) {
+
+	sqlite3_stmt	*stmt;
+	GChecksum	*ck = g_checksum_new(G_CHECKSUM_SHA1);
+	int		result;
+
+	if(prepare(db, &stmt, (tg_id == NONE)
+		? "SELECT DISTINCT signature FROM \"type_index\" ORDER BY signature;"
+		: "SELECT DISTINCT signature FROM \"type_index\" WHERE tg_id = ? ORDER BY signature;") != SQLITE_OK) {
+		g_checksum_free(ck);
+		return 1;
+	}
+	if(tg_id != NONE)
+		sqlite3_bind_int64(stmt, 1, tg_id);
+
+	while((result = sqlite3_step(stmt)) == SQLITE_ROW) {
+		uint64_t	v = (uint64_t) sqlite3_column_int64(stmt, 0);
+		guint8		bytes[8];
+
+		for(int i = 0; i < 8; i++)
+			bytes[i] = (guint8) (v >> (56 - 8 * i));
+		g_checksum_update(ck, bytes, sizeof(bytes));
+	}
+	sqlite3_finalize(stmt);
+
+	if(result != SQLITE_DONE) {
+		fprintf(stderr, "sql_typespace_store() - cannot read the type index: %s\n", sqlite3_errmsg(db));
+		g_checksum_free(ck);
+		return 1;
+	}
+	*sig = sig_done(ck);
+
+	return 0;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 A composition signature written to types.db (db): the TG's (build_tgs, tg_id) or the
+// typespace's (tg_id NONE). 0 on success
+static int store_signature(sqlite3 *db, long tg_id) {
+
+	sqlite3_stmt	*stmt;
+	int64_t		sig;
+	int		result;
+
+	if(composition_signature(db, tg_id, &sig))
+		return 1;
+
+	if(prepare(db, &stmt, (tg_id == NONE)
+		? "UPDATE \"typespace\" SET signature = ?;"
+		: "UPDATE \"build_tgs\" SET signature = ? WHERE id = ?;") != SQLITE_OK)
+		return 1;
+	sqlite3_bind_int64(stmt, 1, sig);
+	if(tg_id != NONE)
+		sqlite3_bind_int64(stmt, 2, tg_id);
+	result = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+
+	if(result != SQLITE_DONE) {
+		fprintf(stderr, "sql_typespace_store() - cannot write a composition signature: %s\n", sqlite3_errmsg(db));
+		return 1;
+	}
+
+	return 0;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 The body of sql_typespace_store(), inside its transaction; the TG database is attached as tg.
+// 0 on success
+static int typespace_fill(sqlite3 *db, struct tg_spec *tg) {
+
+	sqlite3_stmt	*stmt;
+	GHashTableIter	iter;
+	gpointer	target;
+	long		tg_id;
+	int		result, complete = 1;
+	char		text[256];
+
+	// The build: recorded by the first TG indexed, every later TG must be of the same build
+	if(prepare(db, &stmt, "SELECT base FROM \"typespace\";") != SQLITE_OK)
+		return 1;
+	if(sqlite3_step(stmt) == SQLITE_ROW) {
+		const char *have = (const char *) sqlite3_column_text(stmt, 0);
+
+		result = (have == NULL || strcmp(have, tg->base) != 0);
+		if(result)
+			fprintf(stderr, "sql_typespace_store() - types.db holds the build at '%s', not '%s'\n",
+				have ? have : "(null)", tg->base);
+		sqlite3_finalize(stmt);
+		if(result)
+			return 1;
+	}
+	else {
+		sqlite3_finalize(stmt);
+		if(prepare(db, &stmt, "INSERT INTO \"typespace\" (base, signature) VALUES (?, NULL);") != SQLITE_OK)
+			return 1;
+		sqlite3_bind_text(stmt, 1, tg->base, -1, SQLITE_TRANSIENT);
+		result = sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+		if(result != SQLITE_DONE) {
+			fprintf(stderr, "sql_typespace_store() - cannot record the build: %s\n", sqlite3_errmsg(db));
+			return 1;
+		}
+	}
+
+	// The TG's id, its row added the first time
+	if(prepare(db, &stmt, "INSERT OR IGNORE INTO \"build_tgs\" (v_filepath) VALUES (?);") != SQLITE_OK)
+		return 1;
+	sqlite3_bind_text(stmt, 1, tg->path, -1, SQLITE_TRANSIENT);
+	result = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	if(result != SQLITE_DONE) {
+		fprintf(stderr, "sql_typespace_store() - cannot add TG '%s': %s\n", tg->path, sqlite3_errmsg(db));
+		return 1;
+	}
+	if(prepare(db, &stmt, "SELECT id FROM \"build_tgs\" WHERE v_filepath = ?;") != SQLITE_OK)
+		return 1;
+	sqlite3_bind_text(stmt, 1, tg->path, -1, SQLITE_TRANSIENT);
+	tg_id = step_find(stmt);
+	sqlite3_finalize(stmt);
+	if(tg_id == NONE)
+		return 1;
+
+	// The TG's rows, replaced, and its composition signature; the typespace has changed, so its signature no
+	// longer holds
+	snprintf(text, sizeof(text),
+		"DELETE FROM \"type_index\" WHERE tg_id = %ld;"
+		"INSERT INTO \"type_index\" (signature, tg_id, kind, type_id)"
+		" SELECT signature, %ld, kind, type_id FROM tg.\"type_signatures\";"
+		"UPDATE \"typespace\" SET signature = NULL;", tg_id, tg_id);
+	if(sql_exec(db, text) != SQLITE_OK || store_signature(db, tg_id))
+		return 1;
+
+	// Complete when every TG of the list (its T lines) is indexed
+	if(prepare(db, &stmt, "SELECT 1 FROM \"build_tgs\" WHERE v_filepath = ?;") != SQLITE_OK)
+		return 1;
+	g_hash_table_iter_init(&iter, tg->targets);
+	while(complete && g_hash_table_iter_next(&iter, &target, NULL)) {
+		sqlite3_bind_text(stmt, 1, (const char *) target, -1, SQLITE_TRANSIENT);
+		complete = (step_find(stmt) != NONE);
+	}
+	sqlite3_finalize(stmt);
+
+	return complete ? store_signature(db, NONE) : 0;
+}
+
+/////////////////////////////////
+// [Claude] 0.9.0 Index a TG in its build's types.db (db, open; tg_db the TG database file, closed by now): the TG's
+// rows replaced by its type_signatures and the typespace signature cleared, then computed when every TG of the
+// list is indexed. One transaction; other TG runs of the build may hold types.db, so it waits for them.
+// 0 on success, 1 otherwise
+int sql_typespace_store(sqlite3 *db, const char *tg_db, struct tg_spec *tg) {
+
+	sqlite3_stmt	*stmt;
+	int		result;
+
+	sqlite3_busy_timeout(db, 600000);
+
+	// outside the transaction, as ATTACH must be
+	if(prepare(db, &stmt, "ATTACH DATABASE ? AS tg;") != SQLITE_OK)
+		return 1;
+	sqlite3_bind_text(stmt, 1, tg_db, -1, SQLITE_TRANSIENT);
+	result = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	if(result != SQLITE_DONE) {
+		fprintf(stderr, "sql_typespace_store() - cannot attach '%s': %s\n", tg_db, sqlite3_errmsg(db));
+		return 1;
+	}
+
+	if(sql_exec(db, "BEGIN IMMEDIATE;") != SQLITE_OK)
+		result = 1;
+	else if((result = typespace_fill(db, tg)) == 0)
+		result = (sql_exec(db, "COMMIT;") != SQLITE_OK);
+	else
+		sql_exec(db, "ROLLBACK;");
+
+	sql_exec(db, "DETACH DATABASE tg;");
+
+	return result;
 }

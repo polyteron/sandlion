@@ -7,18 +7,22 @@
 # Usage: barebear_tgs.pl [-i barebear.json] [-o out.tgs] [-v]
 #	-i	the barebear spec (default ./barebear.json)
 #	-o	output file (default stdout)
-#	-v	also report references outside the build (system libraries, crt objects)
+#	-v	also report objects outside the build (crt objects)
 #
-# Output format, one record per line, fields separated by a tab; every O and L line belongs to the T line
-# above it. Paths are relative to the B directory, normalized (no . or .. components).
-#	B	<base directory>			first line, the spec's build_context.base_directory
-#	T	<kind>	<output>			a translation group: kind is ar, so or exe
-#	O	<object output>	<srcfile>		an object of the TG and the source it was compiled from
-#	L	<static|dynamic>	<whole_archive 0|1>	<linked target output>
+# Output format, one record per line, fields separated by a tab, empty fields kept; every O, L and N line
+# belongs to the T line above it, L and N lines in link order. Paths are relative to the B directory,
+# normalized (no . or .. components).
+#	B	<base directory>				first line, the spec's build_context.base_directory
+#	T	<kind>	<output>	<soname>		a translation group: kind is ar, so or exe; soname from
+#							-Wl,-soname (or -h), empty when there is none
+#	O	<object output>	<srcfile>			an object of the TG and the source it was compiled from
+#	L	<whole_archive 0|1>	<archive>	<cc_name>	a static archive the TG links
+#	N	<library>	<cc_name>			a shared library the TG needs (DT_NEEDED)
 #
 # kind: AR entries are ar; CC entries with -shared in their args are so, other CC entries exe.
-# L kind follows the linked target (ar -> static, so -> dynamic). whole_archive is 1 when the library's
-# placeholder (<static_libs>, ...) sits between -Wl,--whole-archive and -Wl,--no-whole-archive.
+# L and N name a target of the build by its output, or a library from outside the build by cc_name (the -l
+# name: -lz and /usr/lib/x86_64-linux-gnu/libz.so are both z), the other field empty. whole_archive is 1 when
+# the archive's placeholder (<static_libs>, ...) sits between -Wl,--whole-archive and -Wl,--no-whole-archive.
 #
 # Call graph:
 #	main
@@ -26,16 +30,22 @@
 #	 |  |-JSON::PP::decode_json
 #	 |  `-norm_path
 #	 |-index_spec
-#	 |  `-norm_path
+#	 |  |-norm_path
+#	 |  `-so_name
+#	 |     `-wl_tokens
 #	 `-write_target
 #	    |-target_links
 #	    |  |-arg_groups
-#	    |  `-add_member
-#	    |     |-rel_path
-#	    |     |  `-norm_path
-#	    |     `-resolve_target
+#	    |  |-add_member
+#	    |  |  |-rel_path
+#	    |  |  |  `-norm_path
+#	    |  |  |-resolve_target
+#	    |  |  |-cc_name
+#	    |  |  `-add_link
+#	    |  `-add_lib
+#	    |     |-resolve_target
+#	    |     `-add_link
 #	    `-ar_members
-#	       |-rel_path
 #	       `-add_member
 
 use strict;
@@ -54,7 +64,7 @@ my %Objects;		# see index_spec
 my %Targets;		# see index_spec
 my %ByName;		# see index_spec
 my %Counts = (
-	external	=> 0,
+	external	=> 0,		# objects outside the build (crt objects)
 	unresolved	=> 0,
 	nosource	=> 0,
 );
@@ -158,8 +168,9 @@ sub rel_path {
 # }                                             # '' for objects without a source (ld -r -b binary)
 # %Targets = {
 #     $path => {                                # normalized target output
-#         kind => <string>,                     # ar, so, exe
-#         spec => <hash>,                       # the target's AR or CC value in %$Spec
+#         kind    => <string>,                  # ar, so, exe
+#         so_name => <string>,                  # soname of an so, '' when it has none and for ar, exe
+#         spec    => <hash>,                    # the target's AR or CC value in %$Spec
 #     },
 # }
 # %ByName = {
@@ -186,6 +197,7 @@ sub index_spec {
 		if (exists($t->{AR})) {
 			$Targets{$path} = {
 				kind	=> 'ar',
+				so_name	=> '',
 				spec	=> $t->{AR},
 			};
 		} else {
@@ -193,12 +205,89 @@ sub index_spec {
 
 			$Targets{$path} = {
 				kind	=> $shared ? 'so' : 'exe',
+				so_name	=> $shared ? so_name($t->{CC}{args}) : '',
 				spec	=> $t->{CC},
 			};
 		}
 		($name) = $path =~ m{([^/]+)$};
 		push(@{$ByName{$name}}, $path);
 	}
+}
+
+# wl_tokens: the linker options of a CC target's args, in order (every -Wl,a,b split at its commas)
+sub wl_tokens {
+	my ($args) = @_;
+	my @tokens;
+
+	for my $a (@$args) {
+		next if ($a !~ m{^-Wl,(.*)$});
+		push(@tokens, split(/,/, $1));
+	}
+	return @tokens;
+}
+
+# so_name: the soname a CC target's args give its output: -soname X, -soname=X, -h X; '' when none
+# (libtool passes "-Wl,-soname" and "-Wl,libcurl.so.4" as two args, so the tokens are taken across args)
+sub so_name {
+	my ($args) = @_;
+	my @tokens = wl_tokens($args);
+
+	for my $i (0 .. $#tokens) {
+		my $w = $tokens[$i];
+
+		return $1 if ($w =~ m{^--?soname=(.+)$});
+		return $tokens[$i + 1] if (($w eq '-soname' || $w eq '--soname' || $w eq '-h') && $i < $#tokens);
+	}
+	return '';
+}
+
+# cc_name: the -l name of a library file: /usr/lib/x86_64-linux-gnu/libz.so -> z,
+# libsysprof-capture-4.a -> sysprof-capture-4
+sub cc_name {
+	my ($path) = @_;
+	my ($name) = $path =~ m{([^/]+)$};
+
+	$name =~ s{^lib}{};
+	$name =~ s{\.so(\.[0-9.]+)?$}{};
+	$name =~ s{\.a$}{};
+	return $name;
+}
+
+# add_link: record one static or needed library of a target, once, in link order
+# A library placed several times keeps its first position, and whole_archive if any placement had it.
+# %$links = {
+#     static => [                               # L lines
+#         {
+#             path  => <string>,                # target output, '' outside the build
+#             cc    => <string>,                # cc_name, '' for a target of the build
+#             whole => <number>,                # 0 or 1
+#         },
+#     ],
+#     needed => [                               # N lines, entries as in static (whole unused)
+#         {
+#             path  => <string>,
+#             cc    => <string>,
+#             whole => <number>,
+#         },
+#     ],
+#     seen   => {
+#         $key => <hash>,                       # path, or -l<cc> outside the build => the entry above
+#     },
+# }
+sub add_link {
+	my ($links, $list, $path, $cc, $whole) = @_;
+	my $key = ($path ne '') ? $path : "-l$cc";
+
+	if (exists($links->{seen}{$key})) {
+		$links->{seen}{$key}{whole} = 1 if ($whole);
+		return;
+	}
+	$links->{seen}{$key} = {
+		path	=> $path,
+		cc	=> $cc,
+		whole	=> $whole,
+	};
+	push(@{$links->{$list}}, $links->{seen}{$key});
 }
 
 # resolve_target: find the target a linked library path names
@@ -225,16 +314,22 @@ sub resolve_target {
 }
 
 # add_member: classify one entry of a target's input lists and record it
-# An object goes to @$objs; a library (or an archive given as an object) goes to the links of the
-# target, keeping the first position and whole_archive if any placement had it.
+# An object goes to @$objs; an archive or shared library (also one given as an object) goes to the links
+# of the target, a library outside the build by its cc_name; an object outside the build is dropped.
 sub add_member {
-	my ($t, $dir, $item, $whole, $objs, $links, $order) = @_;
+	my ($t, $dir, $item, $whole, $objs, $links) = @_;
 	my $p = rel_path($dir, $item);
 	my $l;
 
 	if (!defined($p)) {
-		$Counts{external}++;
-		print(STDERR "$t: external $item\n") if ($Verbose);
+		if ($item =~ m{\.a$}) {
+			add_link($links, 'static', '', cc_name($item), $whole);
+		} elsif ($item =~ m{\.so(\.[0-9.]+)?$}) {
+			add_link($links, 'needed', '', cc_name($item), 0);
+		} else {
+			$Counts{external}++;
+			print(STDERR "$t: external $item\n") if ($Verbose);
+		}
 		return;
 	}
 	if (exists($Objects{$p})) {
@@ -243,16 +338,28 @@ sub add_member {
 	}
 
 	$l = resolve_target($p);
-	if (!defined($l)) {
+	if (!defined($l) || $Targets{$l}{kind} eq 'exe') {
 		$Counts{unresolved}++;
 		print(STDERR "$t: unresolved $item\n");
 		return;
 	}
-	if (!exists($links->{$l})) {
-		$links->{$l} = $whole;
-		push(@$order, $l);
-	} elsif ($whole) {
-		$links->{$l} = 1;
+	if ($Targets{$l}{kind} eq 'ar') {
+		add_link($links, 'static', $l, '', $whole);
+	} else {
+		add_link($links, 'needed', $l, '', 0);
+	}
+}
+
+# add_lib: record a -l library: a shared library of the build when exactly one carries that name
+# (libfoo.so or a versioned libfoo.so.N), otherwise a library from outside the build by its cc_name
+sub add_lib {
+	my ($links, $name) = @_;
+	my $l = resolve_target("lib$name.so");
+
+	if (defined($l) && $Targets{$l}{kind} eq 'so') {
+		add_link($links, 'needed', $l, '', 0);
+	} else {
+		add_link($links, 'needed', '', $name, 0);
 	}
 }
 
@@ -271,11 +378,13 @@ sub arg_groups {
 	return \@groups;
 }
 
-# target_links: walk a CC target's args, placing its input groups at their placeholders
+# target_links: walk a CC target's args, placing its input groups at their placeholders and its -l
+# libraries where they stand
 # Each placeholder instance consumes the next group of its list; the whole_archive state at that point
 # applies to the group. Groups no placeholder consumed are still added, with whole_archive 0.
 sub target_links {
-	my ($t, $cc, $objs, $links, $order) = @_;
+	my ($t, $cc, $objs, $links) = @_;
+	my $args   = $cc->{args};
 	my %groups = (
 		'<objects>'	=> arg_groups($cc->{objects}),
 		'<static_libs>'	=> arg_groups($cc->{static_libs}),
@@ -283,7 +392,17 @@ sub target_links {
 	);
 	my $whole  = 0;
 
-	for my $a (@{$cc->{args}}) {
+	for my $i (0 .. $#$args) {
+		my $a = $args->[$i];
+
+		if ($a =~ m{^-l(.+)$}) {
+			add_lib($links, $1);
+			next;
+		}
+		if ($a eq '-l' && $i < $#$args) {
+			add_lib($links, $args->[$i + 1]);
+			next;
+		}
 		if ($a =~ m{^-Wl,(.*)$}) {
 			for my $w (split(/,/, $1)) {
 				$whole = 1 if ($w eq '--whole-archive');
@@ -294,14 +413,14 @@ sub target_links {
 		next if (!exists($groups{$a}) || !@{$groups{$a}});
 
 		for my $item (@{shift(@{$groups{$a}})}) {
-			add_member($t, $cc->{path}, $item, $whole, $objs, $links, $order);
+			add_member($t, $cc->{path}, $item, $whole, $objs, $links);
 		}
 	}
 
 	for my $ph (sort(keys(%groups))) {
 		for my $g (@{$groups{$ph}}) {
 			for my $item (@$g) {
-				add_member($t, $cc->{path}, $item, 0, $objs, $links, $order);
+				add_member($t, $cc->{path}, $item, 0, $objs, $links);
 			}
 		}
 	}
@@ -309,28 +428,33 @@ sub target_links {
 
 # ar_members: collect the inputs of every ar invocation of an AR target
 sub ar_members {
-	my ($t, $ar, $objs, $links, $order) = @_;
+	my ($t, $ar, $objs, $links) = @_;
 
 	for my $inv (@$ar) {
 		for my $item (@{$inv->{input}}) {
-			add_member($t, $inv->{path}, $item, 0, $objs, $links, $order);
+			add_member($t, $inv->{path}, $item, 0, $objs, $links);
 		}
 	}
 }
 
-# write_target: print one T record with its O and L lines
+# write_target: print one T record with its O, L and N lines
 sub write_target {
 	my ($out, $t) = @_;
 	my $tg    = $Targets{$t};
-	my (@objs, %links, @order, %seen);
+	my %links = (
+		static	=> [],
+		needed	=> [],
+		seen	=> {},
+	);
+	my (@objs, %seen);
 
 	if ($tg->{kind} eq 'ar') {
-		ar_members($t, $tg->{spec}, \@objs, \%links, \@order);
+		ar_members($t, $tg->{spec}, \@objs, \%links);
 	} else {
-		target_links($t, $tg->{spec}, \@objs, \%links, \@order);
+		target_links($t, $tg->{spec}, \@objs, \%links);
 	}
 
-	print($out "T\t$tg->{kind}\t$t\n");
+	print($out "T\t$tg->{kind}\t$t\t$tg->{so_name}\n");
 	for my $o (@objs) {
 		next if ($seen{$o}++);
 		if ($Objects{$o} eq '') {
@@ -339,10 +463,11 @@ sub write_target {
 		}
 		print($out "O\t$o\t$Objects{$o}\n");
 	}
-	for my $l (@order) {
-		my $kind = ($Targets{$l}{kind} eq 'ar') ? 'static' : 'dynamic';
-
-		print($out "L\t$kind\t$links{$l}\t$l\n");
+	for my $l (@{$links{static}}) {
+		print($out "L\t$l->{whole}\t$l->{path}\t$l->{cc}\n");
+	}
+	for my $l (@{$links{needed}}) {
+		print($out "N\t$l->{path}\t$l->{cc}\n");
 	}
 }
 
@@ -368,7 +493,7 @@ sub main {
 	}
 	close($out) if ($opts{o} ne '-');
 
-	print(STDERR "external references: $Counts{external}, unresolved: $Counts{unresolved}, ",
+	print(STDERR "external objects: $Counts{external}, unresolved: $Counts{unresolved}, ",
 		"objects without source: $Counts{nosource}\n");
 }
 

@@ -2,7 +2,8 @@
 //
 // type_id() turns a clang type into a derived_types row, storing every type beneath it first: the
 // derivatives of its chain, and the record, typedef, enum or prototype its root names.
-// Records, typedefs and enums are keyed by location + content hash. The hash is computed before anything is
+// Records, typedefs and enums are keyed by content hash ([Claude] 0.9.0 step 6.2: no longer location + content
+// hash; glibc's guarded copies of one typedef made one type four rows). The hash is computed before anything is
 // stored, over the clang types alone. A type it refers to contributes its kind and name, never its location
 // (glibc writes pid_t in several headers); held by value it also contributes its content hash. Under a pointer,
 // in a function's return or parameters, or as a typedef's target, kind and name are all, so whether a TU sees
@@ -27,6 +28,8 @@
 // │   │   └── store_constants
 // │   └── prototype_id ── type_id, sql_prototype
 // └── store_dtype ── sql_type_derivative, sql_derived_type
+// [Claude] signatures (type_signatures): store_named ── named_signature, prototype_id ── proto_signature,
+// store_dtype ── dtype_signature; each ── sig_str / sig_int, sql_type_signature, sql_insert_type_signature
 
 #include<stdio.h>
 #include<stdlib.h>
@@ -819,6 +822,60 @@ static void store_typedef(struct collector *coll, struct named *n) {
 }
 
 /////////////////////////////////
+// [Claude] signatures: strings go in with their NUL, numbers as decimal strings (as the content hash does)
+static void sig_str(GChecksum *ck, const char *s) {
+
+	g_checksum_update(ck, (const guchar *) s, strlen(s) + 1);
+}
+
+static void sig_int(GChecksum *ck, long long v) {
+
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%lld", v);
+	sig_str(ck, buf);
+}
+
+/////////////////////////////////
+// [Claude] The signature: the first 8 bytes of the SHA1, big-endian; frees the checksum
+// [Claude] 0.9.0 not static: db/sql.c makes the typespace signature with it
+int64_t sig_done(GChecksum *ck) {
+
+	guint8		digest[20];
+	gsize		len = sizeof(digest);
+	uint64_t	v = 0;
+
+	g_checksum_get_digest(ck, digest, &len);
+	g_checksum_free(ck);
+	for(int i = 0; i < 8; i++)
+		v = (v << 8) | digest[i];
+
+	return (int64_t) v;
+}
+
+/////////////////////////////////
+// root_types id of a named type: the type_signatures and tu_types kind of its row
+static int named_root(struct named *n) {
+
+	return n->kind == NK_typedef ? RT_typedef :
+	       n->kind == NK_enum    ? RT_enum :
+	       clang_getCursorKind(n->decl) == CXCursor_UnionDecl ? RT_union : RT_struct;
+}
+
+/////////////////////////////////
+// [Claude] A new typedef, record or enum row's signature: kind, content hash ([Claude] 0.9.0 step 6.2: no location,
+// as the row). Stored before the row's content, which may refer back to it
+static void named_signature(struct collector *coll, struct named *n) {
+
+	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
+
+	sig_str(ck, "N");
+	sig_int(ck, named_root(n));
+	g_checksum_update(ck, n->hash, sizeof(n->hash));
+
+	sql_insert_type_signature(coll, named_root(n), n->id, sig_done(ck));
+}
+
+/////////////////////////////////
 // The TU saw this row: a shared row may hold another TU's choice among equivalent types (same name and
 // hash, written elsewhere), and tu_types says which one this TU used. Returns the row id
 static long tu_saw(struct collector *coll, struct named *n) {
@@ -826,11 +883,7 @@ static long tu_saw(struct collector *coll, struct named *n) {
 	if(n->id == NONE)
 		return NONE;
 
-	int root = n->kind == NK_typedef ? RT_typedef :
-		   n->kind == NK_enum    ? RT_enum :
-		   clang_getCursorKind(n->decl) == CXCursor_UnionDecl ? RT_union : RT_struct;
-
-	sql_insert_tu_type(coll, root, n->id);
+	sql_insert_tu_type(coll, named_root(n), n->id);
 
 	return n->id;
 }
@@ -844,7 +897,7 @@ static long store_named(struct collector *coll, struct named *n) {
 
 	named_hash(coll, n);
 
-	n->id = sql_find_named(coll, n->kind, n->file_id, n->line, n->col, n->hash, sizeof(n->hash));
+	n->id = sql_find_named(coll, n->kind, n->hash, sizeof(n->hash));	// [Claude] 0.9.0 step 6.2 by content
 	if(n->id != NONE)
 		return tu_saw(coll, n);
 
@@ -865,28 +918,48 @@ static long store_named(struct collector *coll, struct named *n) {
 					(size < 0 ? RF_incomplete : (record_partial(coll, n) ? RF_partial : 0));
 
 			n->id = sql_insert_record(coll, label, n->file_id, n->line, n->col, n->hash, sizeof(n->hash), flags, size);
+			if(n->id != NONE)
+				named_signature(coll, n);		// [Claude]
 			if(n->id != NONE && size >= 0)
 				clang_Type_visitFields(t, store_field, &fc);
 			break;
 		}
 		case NK_typedef:
 			n->id = sql_insert_typedef(coll, label, n->file_id, n->line, n->col, n->hash, sizeof(n->hash));
-			if(n->id != NONE)
+			if(n->id != NONE) {
+				named_signature(coll, n);		// [Claude]
 				store_typedef(coll, n);
+			}
 			break;
 		case NK_enum: {
 			struct dtype base;
 			int root = peel_type(coll, clang_getCanonicalType(clang_getEnumDeclIntegerType(n->decl)), &base) ? RT_int : base.root;
 
 			n->id = sql_insert_enum(coll, label, n->file_id, n->line, n->col, n->hash, sizeof(n->hash), root);
-			if(n->id != NONE)
+			if(n->id != NONE) {
+				named_signature(coll, n);		// [Claude]
 				clang_visitChildren(n->decl, store_constant, &fc);
+			}
 			break;
 		}
 	}
 	g_free(name);
 
 	return tu_saw(coll, n);
+}
+
+/////////////////////////////////
+// [Claude] A new prototype row's signature: is_variadic, then the signature of each type of its dtype_list
+static void proto_signature(struct collector *coll, long proto, const uint32_t *list, int n, int variadic) {
+
+	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
+
+	sig_str(ck, "P");
+	sig_int(ck, variadic);
+	for(int i = 0; i < n; i++)
+		sig_int(ck, list[i] ? sql_type_signature(coll, 0, list[i]) : 0);
+
+	sql_insert_type_signature(coll, RT_function, proto, sig_done(ck));
 }
 
 /////////////////////////////////
@@ -925,8 +998,10 @@ static long prototype_id(struct collector *coll, CXType t) {
 	}
 	else {
 		proto = sql_prototype(coll, (const uint32_t *) list->data, list->len, variadic);
-		if(proto != NONE)
+		if(proto != NONE) {
 			g_hash_table_insert(ts->proto_ids, bkey, GSIZE_TO_POINTER(proto));
+			proto_signature(coll, proto, (const uint32_t *) list->data, list->len, variadic);	// [Claude]
+		}
 		else
 			g_bytes_unref(bkey);
 	}
@@ -1054,6 +1129,25 @@ static long derivative_id(struct collector *coll, struct link *l) {
 }
 
 /////////////////////////////////
+// [Claude] A new derived_types row's signature: root, the root's qualifiers, the signature of the definition the
+// root names (0 for none), then each chain link's qualifier_flags and size_array
+static void dtype_signature(struct collector *coll, long id, struct dtype *d) {
+
+	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
+
+	sig_str(ck, "D");
+	sig_int(ck, d->root);
+	sig_int(ck, d->quals);
+	sig_int(ck, d->def_id ? sql_type_signature(coll, d->root, d->def_id) : 0);
+	for(int i = 0; i < d->n; i++) {
+		sig_int(ck, d->links[i].flags);
+		sig_int(ck, d->links[i].size);
+	}
+
+	sql_insert_type_signature(coll, 0, id, sig_done(ck));
+}
+
+/////////////////////////////////
 // The derived_types row of a taken-apart type; resolved is the fully resolved type's id, 0 for this row itself
 static long store_dtype(struct collector *coll, struct dtype *d, long resolved) {
 
@@ -1086,6 +1180,7 @@ static long store_dtype(struct collector *coll, struct dtype *d, long resolved) 
 	long id = sql_derived_type(coll, d->root, d->def_id, d->quals, chain, d->n * sizeof(uint32_t), resolved);
 	if(id != NONE) {
 		g_hash_table_insert(ts->dtype_ids, bkey, GSIZE_TO_POINTER(id));
+		dtype_signature(coll, id, d);		// [Claude]
 		return id;
 	}
 	g_bytes_unref(bkey);
