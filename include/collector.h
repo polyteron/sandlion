@@ -1,4 +1,4 @@
-// [Claude] 0.9.0 5d collector.h (was sapling.h): the collector's own definitions. The db layer's are in
+// [Claude] 0.9.0 5d collector.h: the collector's own definitions. The db layer's are in
 // db/db_internal.h (included below), the consumer interface in db/sandlion.h
 #pragma once
 #include<sqlite3.h>
@@ -225,7 +225,7 @@ struct function_data {
 ////////////////////
 ////////////////////
 // [Claude] 0.9.0 A static archive or needed shared library of the TG, an L or N line of the TG list: path is a
-// target of the cfg_build (its output, relative to the build base), cc_name a library from outside the cfg_build (-lz: z);
+// target of the build (its output, relative to the build base), cc_name a library from outside the build (-lz: z);
 // the other is NULL
 struct tg_link {
 	char		*path;
@@ -265,7 +265,7 @@ struct tg_spec {
 	GPtrArray	*needed;	// struct tg_link, the N lines in link order, once each
 	GPtrArray	*inputs;	// [Claude] 0.9.0 step 8.2 struct tg_input, the link command's inputs in order
 	GHashTable	*so_names;	// target output -> soname, every so of the list that has one
-	GHashTable	*targets;	// every T line's output: the TGs of the cfg_build (types.db)
+	GHashTable	*targets;	// every T line's output: the TGs of the build (types.db)
 	// [Claude] 0.9.0 step 8 an archive the TG links (L) dissolves into it, as ld copies its members: its objects
 	// are the TG's own, each remembering the archive (its L line's) it came from
 	GHashTable	*member_of;	// resolved object path or source path -> archive path, for archive members
@@ -406,6 +406,7 @@ void		locals_collect(struct collector *, struct function_data *, long, long);
 void		symbol_define(struct collector *, CXCursor, long);			// [Claude] 0.9.0 stage 3
 long		stub_collect(struct collector *, CXCursor);		// [Claude] 0.9.0 step 6.3 its id
 int		cursor_is_builtin(CXCursor);					// [Claude] 0.9.0 step 8
+void		references_resolve(struct collector *);				// [Claude] 0.9.0 stage 3
 
 // link.c [Claude] 0.9.0 step 7
 int		link_static(struct collector *);
@@ -413,4 +414,3 @@ int		link_static(struct collector *);
 // archives.c [Claude] 0.9.0 step 8.2
 GHashTable *	archives_pull_members(struct tg_spec *, sqlite3 *, const char *);
 int		archive_is_whole(struct tg_spec *, long);
-void		references_resolve(struct collector *);				// [Claude] 0.9.0 stage 3

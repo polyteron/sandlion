@@ -1,4 +1,4 @@
--- [Claude] 0.9.0 holding: scanbear-related tables taken out of the Redwood copy's schema (db/sapling.sql),
+-- [Claude] 0.9.0 holding: scanbear-related tables taken out of the Redwood copy's schema (db/sandlion.sql),
 -- kept for reuse: skipped ranges and macro collection (macros.cpp, preprocessor.c)
 
 -- MACROS ----------------------------------------------------------

@@ -1,4 +1,4 @@
-// [Claude] macros.cpp: macro definitions and uses (Sapling 0.8.8, db/sapling.sql MACROS)
+// [Claude] macros.cpp: macro definitions and uses (0.8.8, db/sandlion.sql MACROS)
 //
 // libclang has no API for a macro's parameters or body, or for the definition in effect at a use, so this
 // reads clang's own objects behind the TU libclang parsed: CXTranslationUnit -> ASTUnit -> Preprocessor and
@@ -24,7 +24,7 @@
 #include<clang/Lex/Lexer.h>
 
 extern "C" {
-#include "sapling.h"
+#include "collector.h"
 }
 
 // libclang's private CXTranslationUnitImpl (tools/libclang/CXTranslationUnit.h), up to the member used here;

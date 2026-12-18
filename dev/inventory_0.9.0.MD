@@ -1,7 +1,7 @@
 ==============================================================================
-SAPLING 0.9.0 INVENTORY (revision pass, step 5a)
+SANDLION 0.9.0 INVENTORY (revision pass, step 5a)
 ==============================================================================
-State of the code after step 4 (sapling-0.9.0-gc4), before any revision:
+State of the code after step 4 (0.9.0-gc4), before any revision:
 what each file does, every function with its callers, dead code and
 duplication, where libclang code reaches the database, and the coding
 style rules (review notes) against the code. Function names are
@@ -11,7 +11,7 @@ the ones after the renames (section 7).
 1. FILES
 ------------------------------------------------------------------------------
   file             lines  does
-  sapling.c         1025  main; per TU: parse, collect the TU's own and
+  sandlion.c         1025  main; per TU: parse, collect the TU's own and
                           referenced header functions, file-scope
                           variables and initializers; header function
                           hashing (shared bodies); the two collection
@@ -33,7 +33,7 @@ the ones after the renames (section 7).
   archives.c         319  archive member pulling (8.2)
   db/sql.c          1776  every prepared statement and sql_* function,
                           TU removal, typespace, GC
-  include/sapling.h  528  all shared structs, enums, prototypes
+  include/collector.h 528  all shared structs, enums, prototypes
 
 ------------------------------------------------------------------------------
 2. FUNCTIONS
@@ -43,7 +43,7 @@ the ones after the renames (section 7).
   Visitors are listed under the function that passes them to
   clang_visitChildren.
 
-sapling.c
+sandlion.c
   print_usage                        s     20  main
   path_resolve                       s     13  commands_collect, main
   args_get_hash                      s     15  tu_collect
@@ -71,7 +71,7 @@ sapling.c
   main                               x    186  NONE
 
 cursors.c
-  cxstring_take                      x      9  sapling.c:commands_collect, sapling.c:function_collect, sapling.c:initializer_collect, types.c:enum_constant_store, types.c:field_store, types.c:record_is_typedef_named, types.c:resolve_user_defined_type, types.c:store_user_defined_type, types.c:type_walk_constant, types.c:type_walk_field, types.c:type_walk_ref, types.c:user_defined_type_walk
+  cxstring_take                      x      9  sandlion.c:commands_collect, sandlion.c:function_collect, sandlion.c:initializer_collect, types.c:enum_constant_store, types.c:field_store, types.c:record_is_typedef_named, types.c:resolve_user_defined_type, types.c:store_user_defined_type, types.c:type_walk_constant, types.c:type_walk_field, types.c:type_walk_ref, types.c:user_defined_type_walk
   visit_child                        s      6  cursor_get_children
   cursor_get_children                x      8  expressions.c:expr_add_sizeof, expressions.c:expr_add_stmt_expr, expressions.c:expr_children, statements.c:function_process_body, statements.c:stmt_add
 
@@ -79,16 +79,16 @@ macros.c
   macro_get_expansion_offset         x      9  expressions.c:expr_add_sizeof, expressions.c:type_ref_is_whole_operand, statements.c:stmt_for_get_parts
 
 files.c
-  cxfile_get_path                    x     32  cxfile_lookup_file_id, visit_inclusion, sapling.c:cursor_is_native, types.c:resolve_user_defined_type
-  path_is_native                     x      6  file_get_origin, sapling.c:cursor_is_native
+  cxfile_get_path                    x     32  cxfile_lookup_file_id, visit_inclusion, sandlion.c:cursor_is_native, types.c:resolve_user_defined_type
+  path_is_native                     x      6  file_get_origin, sandlion.c:cursor_is_native
   file_get_origin                    s     13  db_resolve_file_id
   file_get_hash                      s     20  file_get_current_hash
   file_get_current_hash              x     12  db/sql.c:db_tu_is_current, visit_inclusion
   db_resolve_file_id                 s     32  cxfile_lookup_file_id, path_lookup_file_id
-  cxfile_lookup_file_id              x     19  entities.c:location_resolve_id, visit_inclusion, sapling.c:callee_get_key, sapling.c:cursor_is_in_main_file, types.c:resolve_user_defined_type
-  path_lookup_file_id                x      4  sapling.c:tu_collect
+  cxfile_lookup_file_id              x     19  entities.c:location_resolve_id, visit_inclusion, sandlion.c:callee_get_key, sandlion.c:cursor_is_in_main_file, types.c:resolve_user_defined_type
+  path_lookup_file_id                x      4  sandlion.c:tu_collect
   visit_inclusion                    s     40  inclusions_collect
-  inclusions_collect                 x      6  sapling.c:tu_collect
+  inclusions_collect                 x      6  sandlion.c:tu_collect
 
 tgs.c
   path_canonicalize                  s     13  tg_dissolve_archive, tg_owns_command, tg_read
@@ -99,11 +99,11 @@ tgs.c
   tg_link_free                       s      8  tg_read
   tg_block_free                      s      8  tg_read
   tg_dissolve_archive                s     28  tg_read, itself
-  tg_free                            x     20  sapling.c:main, tg_read
-  tg_read                            x    117  sapling.c:main
-  tg_owns_command                    x     35  sapling.c:commands_collect
+  tg_free                            x     20  sandlion.c:main, tg_read
+  tg_read                            x    117  sandlion.c:main
+  tg_owns_command                    x     35  sandlion.c:commands_collect
   tg_kind_to_type                    s     10  tg_store
-  tg_store                           x     40  sapling.c:main
+  tg_store                           x     40  sandlion.c:main
 
 statements.c
   tree_add_node                      x     16  expressions.c:expr_add_node, stmt_add
@@ -112,7 +112,7 @@ statements.c
   stmt_add                           x    178  expressions.c:expr_add_stmt_expr, function_process_body, stmt_add_children, itself
   visit_label_ref                    s      9  stmt_resolve_gotos
   stmt_resolve_gotos                 s     56  function_process_body
-  function_process_body              x     20  sapling.c:function_collect
+  function_process_body              x     20  sandlion.c:function_collect
 
 expressions.c
   cxtype_get_dtype_or_none           s      6  expr_add_cast, expr_add_converted, expr_add_sizeof, expr_add_va_arg
@@ -147,7 +147,7 @@ expressions.c
   expr_add_va_arg                    s      8  expr_add_converted
   expr_add_noop                      s      7  expr_add_converted
   expr_add_converted                 s    114  expr_add, expr_add_child, itself
-  expr_add                           x      4  expr_add_children, sapling.c:initializer_collect, statements.c:stmt_add
+  expr_add                           x      4  expr_add_children, sandlion.c:initializer_collect, statements.c:stmt_add
   expr_add_children                  x     11  statements.c:stmt_add
 
 cfg.c
@@ -168,13 +168,13 @@ cfg.c
   cfg_build_case                     s     21  cfg_build
   cfg_build                          s    100  cfg_build_case, cfg_build_function, cfg_build_if, cfg_build_loop_body, cfg_build_switch, itself
   cfg_prune_empty_blocks             s     73  cfg_build_function
-  cfg_build_function                 x     44  sapling.c:function_collect
+  cfg_build_function                 x     44  sandlion.c:function_collect
 
 types.c
   user_defined_type_free             s      7  types_init
-  types_init                         x     13  sapling.c:main
-  types_tu_finish                    x     16  sapling.c:tu_collect
-  types_free                         x     13  sapling.c:main
+  types_init                         x     13  sandlion.c:main
+  types_tu_finish                    x     16  sandlion.c:tu_collect
+  types_free                         x     13  sandlion.c:main
   builtin_get_root                   s      7  type_decompose, type_walk
   cxtype_get_qualifiers              s     15  type_decompose, type_walk
   cxtype_get_declaration             s      7  cxtype_resolve_user_defined_type, field_is_anonymous_member
@@ -210,77 +210,77 @@ types.c
   dtype_get_signature                s     15  dtype_store
   dtype_store                        s     39  get_dtype_from_cxtype, typedef_store
   get_dtype_from_cxtype              x     21  entities.c:references_resolve, expressions.c:cxtype_get_dtype_or_none, field_store, get_dtype_from_decl, prototype_resolve_id, typedef_store
-  get_dtype_from_decl                x      7  entities.c:builtin_collect, entities.c:stub_collect, entities.c:variable_collect, sapling.c:function_collect
+  get_dtype_from_decl                x      7  entities.c:builtin_collect, entities.c:stub_collect, entities.c:variable_collect, sandlion.c:function_collect
 
 entities.c
   location_resolve_id                s     11  decl_add, shared_function_resolve_declaration, stub_collect, variable_collect
-  decl_add                           x     10  shared_function_resolve_declaration, stub_collect, variable_collect, sapling.c:function_collect
+  decl_add                           x     10  shared_function_resolve_declaration, stub_collect, variable_collect, sandlion.c:function_collect
   cursor_get_store_class             x      9  stub_collect, variable_collect, visit_local
-  variable_collect                   x     27  visit_local, sapling.c:header_variable_keep, sapling.c:visit_tu_cursor
-  shared_function_resolve_declaration x     13  sapling.c:function_collect
+  variable_collect                   x     27  visit_local, sandlion.c:header_variable_keep, sandlion.c:visit_tu_cursor
+  shared_function_resolve_declaration x     13  sandlion.c:function_collect
   visit_var_decl                     s      9  decl_stmt_has_variable
   decl_stmt_has_variable             s      8  locals_collect
   visit_local                        s     21  locals_collect
-  locals_collect                     x     66  sapling.c:function_collect
+  locals_collect                     x     66  sandlion.c:function_collect
   cursor_get_link_name               s     16  stub_collect, symbol_define
   cursor_get_symbol_type             s     10  stub_collect, symbol_define
   cursor_get_symbol_visibility       s      6  stub_collect, symbol_define
-  symbol_define                      x     16  sapling.c:function_collect, sapling.c:visit_tu_cursor
+  symbol_define                      x     16  sandlion.c:function_collect, sandlion.c:visit_tu_cursor
   stub_collect                       x     59  reference_resolve_row
-  row_record                         x     10  builtin_collect, stub_collect, visit_local, sapling.c:function_collect, sapling.c:header_variable_keep, sapling.c:visit_tu_cursor
+  row_record                         x     10  builtin_collect, stub_collect, visit_local, sandlion.c:function_collect, sandlion.c:header_variable_keep, sandlion.c:visit_tu_cursor
   row_lookup                         x     15  builtin_collect, reference_resolve_row, stub_collect
   visit_field                        s     12  references_resolve
   cursor_is_builtin                  x     19  reference_resolve_row, stub_collect
   builtin_collect                    s     22  reference_resolve_row
   reference_resolve_row              s     23  references_resolve
-  references_resolve                 x     37  sapling.c:tu_collect
+  references_resolve                 x     37  sandlion.c:tu_collect
 
 link.c
   db_exec_count_changes              s      7  link_static
-  link_static                        x     70  sapling.c:main
+  link_static                        x     70  sandlion.c:main
 
 archives.c
-  archive_member_free                x     13  archive_load_members, sapling.c:archive_members_drop_unpulled
+  archive_member_free                x     13  archive_load_members, sandlion.c:archive_members_drop_unpulled
   archive_free                       s      7  archives_pull_members
   archive_load_members               s     22  archives_pull_members
   link_state_add_member              s     18  archive_search, archives_pull_members
   archive_member_is_wanted           s     14  archive_search
   archive_search                     s     22  archives_pull_members
-  archive_is_whole                   x     17  sapling.c:archive_members_drop_unpulled, sapling.c:commands_collect
-  archives_pull_members              x    126  sapling.c:main
+  archive_is_whole                   x     17  sandlion.c:archive_members_drop_unpulled, sandlion.c:commands_collect
+  archives_pull_members              x    126  sandlion.c:main
 
 db/sql.c
-  db_exec                            x     12  db_clear_tg_links, db_collect_garbage, db_create_tables, db_delete_tu, db_gc_step, db_open_schema, db_store_typespace, typespace_fill, link.c:db_exec_count_changes, link.c:link_static, sapling.c:archive_members_drop_unpulled, sapling.c:tu_collect, tgs.c:tg_store
+  db_exec                            x     12  db_clear_tg_links, db_collect_garbage, db_create_tables, db_delete_tu, db_gc_step, db_open_schema, db_store_typespace, typespace_fill, link.c:db_exec_count_changes, link.c:link_static, sandlion.c:archive_members_drop_unpulled, sandlion.c:tu_collect, tgs.c:tg_store
   db_create_tables                   s      8  db_open_schema
   db_open_schema                     s     50  db_open, db_open_types
-  db_open                            x      4  sapling.c:main
-  db_open_types                      x      4  sapling.c:main
+  db_open                            x      4  sandlion.c:main
+  db_open_types                      x      4  sandlion.c:main
   db_check_version                   s     27  db_open_schema
   db_prepare_statement               s      9  db_delete_tu, db_get_next_node_id, db_prepare, db_store_typespace, typespace_fill, typespace_get_composition_signature, typespace_store_signature
-  db_prepare                         x    160  sapling.c:main
-  db_finalize                        x      9  sapling.c:main
-  db_get_next_node_id                x     15  sapling.c:main
+  db_prepare                         x    160  sandlion.c:main
+  db_finalize                        x      9  sandlion.c:main
+  db_get_next_node_id                x     15  sandlion.c:main
   blob_is_equal                      s     10  db_tu_is_current
-  db_tu_is_current                   x     32  sapling.c:tu_collect
-  db_delete_tu                       x     80  sapling.c:archive_members_drop_unpulled, sapling.c:tu_collect
-  db_insert_tu                       x     25  sapling.c:tu_collect
+  db_tu_is_current                   x     32  sandlion.c:tu_collect
+  db_delete_tu                       x     80  sandlion.c:archive_members_drop_unpulled, sandlion.c:tu_collect
+  db_insert_tu                       x     25  sandlion.c:tu_collect
   db_bind_id                         s      9  db_insert_declaration, db_insert_function, db_insert_nodes, db_insert_stub_function, db_insert_tu, db_insert_variable, db_lookup_archive_members, db_lookup_stub, db_resolve_scope, db_resolve_symbol
   db_step_done                       s     12  db_delete_tu, db_insert_body, db_insert_enum_constant, db_insert_field, db_insert_function, db_insert_nodes, db_insert_param, db_insert_tg_needed, db_insert_tg_static, db_insert_tu_type, db_insert_type_signature, db_resolve_derived_type, db_resolve_prototype, db_set_declaration_definition, db_set_entity_symbol, db_set_function_declaration, db_set_typedef, db_step_insert
-  db_insert_nodes                    x     30  db_insert_function, sapling.c:initializer_collect
-  db_insert_function                 x     57  sapling.c:function_collect
-  db_lookup_body                     x      6  sapling.c:function_collect
-  db_insert_body                     x      7  sapling.c:function_collect
-  db_insert_param                    x     11  sapling.c:function_collect
-  db_resolve_scope                   x     17  entities.c:locals_collect, sapling.c:function_collect, sapling.c:main, sapling.c:tu_collect
+  db_insert_nodes                    x     30  db_insert_function, sandlion.c:initializer_collect
+  db_insert_function                 x     57  sandlion.c:function_collect
+  db_lookup_body                     x      6  sandlion.c:function_collect
+  db_insert_body                     x      7  sandlion.c:function_collect
+  db_insert_param                    x     11  sandlion.c:function_collect
+  db_resolve_scope                   x     17  entities.c:locals_collect, sandlion.c:function_collect, sandlion.c:main, sandlion.c:tu_collect
   db_resolve_location                x     17  entities.c:location_resolve_id
   db_insert_declaration              x     12  entities.c:decl_add
   db_set_declaration_definition      x      7  entities.c:stub_collect, entities.c:variable_collect
-  db_set_function_declaration        x      7  sapling.c:function_collect
+  db_set_function_declaration        x      7  sandlion.c:function_collect
   db_insert_variable                 x     15  entities.c:stub_collect, entities.c:variable_collect
   db_lookup_user_defined_type_of_dtype x     10  entities.c:references_resolve
   db_lookup_enum_constant            x      9  entities.c:references_resolve
   db_set_reference                   x     20  entities.c:references_resolve
-  db_set_initializer                 x     11  sapling.c:initializer_collect
+  db_set_initializer                 x     11  sandlion.c:initializer_collect
   db_resolve_literal                 x     12  expressions.c:string_literal_resolve
   db_resolve_symbol                  x     19  entities.c:stub_collect, entities.c:symbol_define
   db_set_entity_symbol               x      9  entities.c:stub_collect, entities.c:symbol_define
@@ -289,7 +289,7 @@ db/sql.c
   db_lookup_builtin                  x     12  entities.c:builtin_collect
   db_lookup_shared_var_decl          x     10  entities.c:variable_collect
   db_lookup_shared_func_decl         x     14  entities.c:shared_function_resolve_declaration
-  db_lookup_prototype_of_dtype       x      9  entities.c:builtin_collect, entities.c:stub_collect, sapling.c:function_collect
+  db_lookup_prototype_of_dtype       x      9  entities.c:builtin_collect, entities.c:stub_collect, sandlion.c:function_collect
   db_bind_blob                       s      7  db_resolve_derived_type, db_resolve_prototype, db_set_typedef
   db_step_find                       s     11  db_lookup_body, db_lookup_builtin, db_lookup_enum_constant, db_lookup_prototype_of_dtype, db_lookup_shared_func_decl, db_lookup_shared_var_decl, db_lookup_stub, db_lookup_user_defined_type, db_lookup_user_defined_type_of_dtype, db_resolve_derived_type, db_resolve_literal, db_resolve_location, db_resolve_prototype, db_resolve_scope, db_resolve_symbol, db_resolve_tg_row, db_resolve_type_derivative, typespace_fill
   db_bind_text_or_null               s      7  db_insert_param, db_resolve_tg_row
@@ -315,12 +315,12 @@ db/sql.c
   typespace_get_composition_signature s     35  typespace_store_signature
   typespace_store_signature          s     27  typespace_fill
   typespace_fill                     s     82  db_store_typespace
-  db_store_typespace                 x     30  sapling.c:main
-  db_lookup_archive_members          x     25  archives.c:archive_load_members, sapling.c:archive_members_drop_unpulled
+  db_store_typespace                 x     30  sandlion.c:main
+  db_lookup_archive_members          x     25  archives.c:archive_load_members, sandlion.c:archive_members_drop_unpulled
   db_lookup_tu_link_symbols          x     57  archives.c:archive_load_members, archives.c:archives_pull_members
   db_lookup_tu_of_source             x     20  archives.c:archives_pull_members
   db_gc_step                         s      9  db_collect_garbage
-  db_collect_garbage                 x    105  sapling.c:main
+  db_collect_garbage                 x    105  sandlion.c:main
 
 ------------------------------------------------------------------------------
 3. DEAD CODE AND DUPLICATION
@@ -334,14 +334,14 @@ Duplication found in 5a (all merged in 5d, section 7):
       cursor_get_children (statements.c) is the first half of
       cursor_get_expression_children (expressions.c)
   cxstring_take
-      sapling.c and types.c: CXString -> g_strdup'd copy, disposing the
+      sandlion.c and types.c: CXString -> g_strdup'd copy, disposing the
       CXString; the types.c one maps NULL to ""
   hash_add_str/hash_add_int and signature_add_str/signature_add_int
       types.c: the same two functions, one taking struct walk *, the other
       the GChecksum * it holds
 Before the renames the function names type_id, prototype_id and
 store_class were also parameter and variable names (db/sql.c, entities.c,
-sapling.c); the functions are now get_dtype_from_cxtype,
+sandlion.c); the functions are now get_dtype_from_cxtype,
 prototype_resolve_id and cursor_get_store_class.
 ------------------------------------------------------------------------------
 4. LAYERING: libclang code reaching the database
@@ -350,7 +350,7 @@ The design (review notes): libclang -> intern/store layer (deduplicated
 structures for the build's lifetime, ids written back once stored) ->
 db_* interface layer. Today every libclang file calls the DB directly:
   file            sql_* calls  sqlite3_* calls  SQL text
-  sapling.c            28             2          BEGIN/COMMIT/ROLLBACK
+  sandlion.c            28             2          BEGIN/COMMIT/ROLLBACK
   entities.c           25             0
   types.c              16             0
   tgs.c                11             0          BEGIN/COMMIT/ROLLBACK
@@ -367,7 +367,7 @@ Mixed purposes the review named, confirmed:
   db/sql.c typespace_get_composition_signature calls types.c signature_finish (the DB
     layer calling back into types)
 Interned structures that exist: types.c struct type_state (user-defined
-types by key and by declaration, per TU, ids once stored); sapling.c
+types by key and by declaration, per TU, ids once stored); sandlion.c
 header_fns, queued, pending; entities.c rows (row_record/row_lookup,
 "U:"/"S:"/"B:"); files.c file_ids, tu_file_ids, file_hashes. Each is
 filled from libclang and stored by its own caller.
@@ -503,7 +503,7 @@ expressions.c
       a node
 cursor_get_first_token, stmt_for_get_parts and type_ref_is_whole_operand
 tokenize for information libclang's C API does not give; not left over
-from the old Sapling.
+from the old collector.
 files.c
   cxfile_get_path (cxfile_path)        resolved path of a CXFile
   file_get_origin (file_origin)        native/compiler/system/extern
@@ -531,7 +531,7 @@ got db_ names (db_resolve_file_id, db_exec_count_changes) and move in
 user_defined_type_kind, UDT_record/typedef/enum); struct sql_statements
 -> struct db_statements.
 
-sapling.c
+sandlion.c
   usage                            -> print_usage
   resolve_path                     -> path_resolve
   hash_arguments                   -> args_get_hash
@@ -802,7 +802,7 @@ db/sql.c
     gotos_resolve                 -> stmt_resolve_gotos
   entities.c
     declaration_add               -> decl_add
-  merged into cursors.c: cxstring_take (sapling.c, types.c), visit_child
+  merged into cursors.c: cxstring_take (sandlion.c, types.c), visit_child
     and cursor_get_children (statements.c, expressions.c)
   moved to macros.c: macro_get_expansion_offset (statements.c,
     expressions.c)
@@ -810,12 +810,10 @@ db/sql.c
     checksum_add_int
 
 ------------------------------------------------------------------------------
-8. DB LAYER AND RENAME (step 5d)
+8. DB LAYER AND NAMES (step 5d)
 ------------------------------------------------------------------------------
-The project is Sandlion (was Sapling): binary sandlion (default database
-./sandlion.db), sapling.c -> sandlion.c, include/sapling.h ->
-include/collector.h, db/sapling.sql -> db/sandlion.sql (schema.h's array
-sandlion_sql). Sections 1-7 are the state before 5d and keep the old names.
+Names: binary sandlion (default database ./sandlion.db), sandlion.c,
+include/collector.h, db/sandlion.sql (schema.h's array sandlion_sql).
 
 db/sql.c is split; db/ holds every SQL statement and sqlite3_* call but
 those of holding/. The db layer calls nothing in the collector (only

@@ -1,10 +1,10 @@
-SANDLION 0.9.0 WORKLOG (Redwood copy; the project was Sapling)
-==============================================================
+SANDLION 0.9.0 WORKLOG (Redwood copy)
+=====================================
 Current worklog. Supersedes linking_v9x.MD (older worklog, dated reference)
 wherever the two differ. Standard: Redwood ast.sql and cpg.sql; departures
 are made only for cases the Redwood schema did not anticipate.
 Tags: [DONE] implemented, [SETTLED] decided, not implemented, [PROPOSED] put
-forward, not confirmed, [OPEN] undecided.
+forward, not confirmed, [OPEN] undecided, [DEFERRED] set aside by the owner.
 
 PRINCIPLE                                                           [SETTLED]
 Two separate things, never mixed:
@@ -28,7 +28,7 @@ lseek64 under one stub). Withdrawn.
 2 build spec input, one DB per TG                                    [DONE]
 3 type signatures                                                    [DONE]
 4 entities (sections 4-8), in three stages:
-  4.1 functions: Sapling's symbols/tu_functions/calls/SRG removed; scopes
+  4.1 functions: the old symbols/tu_functions/calls/SRG removed; scopes
       (module, tu), functions, func_params, function_bodies          [DONE]
   4.2 variables, function/block scopes, declarations, locations      [DONE]
       header static variables kept when referenced (directly or through a
@@ -58,7 +58,7 @@ lseek64 under one stub). Withdrawn.
       dtype_id (operators hold the computed type; implicit conversions on
       reference nodes), literals; expr 0x1F goes; a declaration's
       initializer inside its decl node, variables.initializer_id -> it.
-      Slot table in db/sapling.sql (trees). Literal tables UNIQUE(value)
+      Slot table in db/sandlion.sql (trees). Literal tables UNIQUE(value)
       (departure). libclang limits: sizeof_type/alignof op_a only for a
       lone type name (no operand type in the API: NULL for sizeof(int),
       sizeof(struct s *), sizeof(S[3])); designators not recorded; wide
@@ -142,7 +142,7 @@ lseek64 under one stub). Withdrawn.
       the archive's DB is missing (collect it first, as the build does).
       Ideal, later: in the install location, found through a cache like
       ld.so.cache.
-      Run (sapling.c): pass 1 collects the TG's own objects and the
+      Run (sandlion.c): pass 1 collects the TG's own objects and the
       members of its --whole-archive archives; archives_pull_members (archives.c)
       walks tg->inputs with ld's symbol table: own objects and whole
       members from the TG's DB, searched archives' members from theirs
@@ -171,7 +171,7 @@ trees in one pass. Version labels for 6-8: open.
 ------------------------------------------------------------------------------
 1. BUILD SPEC INPUT                                                    [DONE]
 ------------------------------------------------------------------------------
-No JSON in Sapling or Redwood. tools/barebear_tgs.pl converts barebear.json
+No JSON in Sandlion or Redwood. tools/barebear_tgs.pl converts barebear.json
 to a TG list (.tgs), tab separated, stand-in until the SQLite spec schema
 (project.sql) is finished:
   B  base directory
@@ -180,7 +180,7 @@ to a TG list (.tgs), tab separated, stand-in until the SQLite spec schema
   L  whole_archive  archive  cc_name      static input, link order
   N  library  cc_name                     DT_NEEDED, link order
 Library outside the build: by cc_name (-lz, /usr/lib/.../libz.so -> z).
-Sapling: -s <list> -g <TG output>; one run per TG, one DB per TG. A compile
+Sandlion: -s <list> -g <TG output>; one run per TG, one DB per TG. A compile
 command belongs to the TG by its -o object, else by its source.
 meta translation_group: a DB refuses a different TG.
 Not yet: version scripts in the list.
@@ -197,7 +197,7 @@ dlopen (.note.dlopen, SD_ELF_NOTE_DLOPEN): own table, later. Its anchors
 (__sd_dlopen_anchor_<tag>, sd-dlopen.h SD_ELF_NOTE_DLOPEN_ANCHORED) are
 declared in C as hidden externs (asm label) but defined in inline asm: weak,
 hidden, %object, in a comdat .note.dlopen group, once per TU that uses the
-macro. Sapling sees only the C declaration, so they stay unbound
+macro. Sandlion sees only the C declaration, so they stay unbound
 module-scope symbols (35 in libsystemd-shared) until the dlopen table reads
 the notes.
 
@@ -222,7 +222,7 @@ still differs (sockaddr variants). Rows keep where the storing TU saw
 them. An untagged type still counts by location where another type
 refers to it (it is only defined in place).                        [SETTLED]
 Incomplete/partial records: never upgraded; record_completions relates them.
-types.db (db/types.sql), one per build, written by sapling -T after each
+types.db (db/types.sql), one per build, written by sandlion -T after each
 TG run (-s/-g), after the TG DB is closed:                           [DONE]
   type_index (signature, tg_id, kind, type_id): where each type is; the
     definitions stay in the TG DBs.
@@ -261,7 +261,7 @@ source_locations. New entity tables use it now; existing tables (trees,
 types, macros, skipped_ranges) move when their own step reworks them.
 What locations are for: mapping structure back to text, so a file, line
 and column can be relayed to the user; and, sparingly, lexical
-disambiguation inside Sapling/Redwood (declarations, macros). Never
+disambiguation inside Sandlion/Redwood (declarations, macros). Never
 identity (a tree node is its id), never structure.                [SETTLED]
 Tree nodes carry no location: a function body's extent is its defining
 declaration's (src_loc_id .. src_range_end), a file-scope initializer's
@@ -356,7 +356,7 @@ symbols    Redwood's, unchanged: external linkage only, link name
 ------------------------------------------------------------------------------
 8. DROPPED                                                          [SETTLED]
 ------------------------------------------------------------------------------
-Sapling's USR symbols table, calls, sym_locations, srg_edges, e_sem_rel_type,
+The old USR symbols table, calls, sym_locations, srg_edges, e_sem_rel_type,
 srg.c, tu_functions. The SRG stood in for missing expression trees.
 Calls: trees (call node 0x72; callee func_ref 0x2A or a pointer expression),
 then cpg.sql calls derived from trees, keyed by the call node (blocks split
@@ -365,7 +365,7 @@ at calls cannot tell nested calls apart: f(g(x), g(y))).
 ------------------------------------------------------------------------------
 8a. HOLDING                                                          [DONE]
 ------------------------------------------------------------------------------
-Old Sapling code that is scanbear's, kept for reuse in holding/ (repo paths
+Old code that is scanbear's, kept for reuse in holding/ (repo paths
 kept), out of the build and the schema:
   macros.cpp, preprocessor.c (skipped ranges; its inclusion tracking stays,
   moved to files.c: tu_files decides whether a TU is current),
@@ -375,7 +375,7 @@ kept), out of the build and the schema:
   sql_*_macro*, the unused-macro collection, bind_extent),
   holding/include/macros.h (struct extent, struct macro_token, flags),
   holding/Makefile.macros (the C++ build that linked libclang-cpp).
-Sapling builds as plain C against libclang. trees has no location
+Sandlion builds as plain C against libclang. trees has no location
 columns; goto back edges go by node order (source order).
 Deleted (SRG remains): struct call_site, function_data.calls, the CFG's
 call-to-block attribution; nothing read it.
@@ -512,10 +512,9 @@ stay element nodes.
                           _root
    No output change intended; the pull and GC checks pass; the rest needs
    gc_test.sh on a real build.                                   [DONE]
-5d renamed Sandlion: binary sandlion, sandlion.c, include/collector.h,
-   db/sandlion.sql, default ./sandlion.db. Test scripts read SANDLION_DIR,
-   or SAPLING_DIR from a params file made before the rename. holding/ keeps
-   the old names (not built). Inventory section 8.               [DONE]
+5d names: binary sandlion, sandlion.c, include/collector.h,
+   db/sandlion.sql, default ./sandlion.db. Test scripts read SANDLION_DIR.
+   Inventory section 8.                                          [DONE]
 5d layering: db/sql.c split into db/db.c (connections, transactions,
    helpers), db_schema.c, db_store.c (the collector's writes), db_read.c
    and db_link.c (the consumer side); db/sandlion.h is the consumer
@@ -663,7 +662,7 @@ stay element nodes.
     undefined name one TU has, the code referring to its stub (an own
     function, an initializer, or a header function with its callers,
     "(cleanup)" for a cleanup call).
-    Design and steps summary: the Claude doc "Sapling working document".
+    Design and steps summary: the Claude doc "Sandlion working document".
     Third and fourth runs (systemd 262.2): only the dlopen anchors among
     object-only definitions; object-only undefined are only what the
     compiler adds (__stack_chk_fail, _GLOBAL_OFFSET_TABLE_, __tls_get_addr,
@@ -690,19 +689,42 @@ stay element nodes.
       emitted with no caller, but cursor_is_marked_used checks only used
       and retain (emit_attributes): they are not kept at all. Covered by
       the same choice.                                               [OPEN]
-    - expr_add_cleanup_call leaves the addrof node's op[0] empty; a
-      written &x has its operand node there (expr_set_op).           [OPEN]
+      Both deferred by the owner: he holds they need deduplication, and
+      wants a review first of why GCC emits header statics nothing
+      references (a use somewhere, debugging or plugins that call GCC's
+      functions after loading; static makes that odd), not discounting
+      GCC's reasoning.                                           [DEFERRED]
+    - expr_add_cleanup_call left the addrof node's op[0] empty; a
+      written &x has its operand node there (expr_set_op). Now op[0] =
+      the var_ref node.                                    [DONE, untested]
     - db_step_done's error message names db_insert_function() for every
-      caller.                                                        [OPEN]
+      caller (not made generic when the helper became shared). Now names
+      db_step_done().                                                [DONE]
     - referenced_functions_collect's comment: the 5c rename turned
-      "changes" into db_exec_count_changes.                          [OPEN]
-    - struct tg_input.whole_archive is set in tgs.c and never read (the
-      pull reads link->whole_archive).                               [OPEN]
+      "changes" into db_exec_count_changes. The same whole-word rename
+      turned "build" into cfg_build (archives.c, sandlion.c, db_write.c,
+      collector.h twice) and "expression" into expr_add (stmt_add's
+      layout comment). All restored.                                 [DONE]
+    - struct tg_input.whole_archive is set in tgs.c and never read: the
+      pull reads link->whole_archive, the flag merged over every placement
+      of the archive (any whole placement makes it whole). ld applies
+      --whole-archive per placement, in command-line order. Which members
+      end up loaded is the same either way, but the order in which
+      definitions are loaded, and so which of duplicate definitions binds
+      (an archive member against an earlier or later object or archive,
+      weak against strong, aliases), follows the placements. Kept: the
+      per-placement flag is what modelling that needs. Not modelled yet
+      (weak and alias attributes are not read; 7.1 leaves several
+      definitions unbound); it was not recorded as deferred.         [OPEN]
     - collector.h declares references_resolve under archives.c; it is in
-      entities.c.                                                    [OPEN]
-    - 6.2 above names db/sapling.sql; the file is db/sandlion.sql.   [OPEN]
-    - db/db_store.c (the old db_write.c, not built) was still in the
-      owner's tree: to be removed.                                   [OPEN]
+      entities.c (moved there from sandlion.c, the declaration stayed at
+      the end and archives.c's group was added above it). Moved to the
+      entities.c group.                                              [DONE]
+    - 6.2 above named the schema file by the old name; now
+      db/sandlion.sql.                                               [DONE]
+    - db/db_store.c (renamed db_write.c in 5e, not built) was still in
+      the owner's tree: to be removed with rm (a tarball cannot delete).
+                                                                     [OPEN]
 6a exports: next (version scripts in the TG list, binutils 2.44 rules).
 
 ------------------------------------------------------------------------------

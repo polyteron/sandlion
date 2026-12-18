@@ -1281,7 +1281,7 @@ int db_insert_tg_needed(struct collector *coll, long tg_id, int seq, long needed
 /////////////////////////////////
 // [Claude] 0.9.0 A composition signature from types.db (db): the first 8 bytes of the SHA1, big-endian (sig_done,
 // types.c), over distinct type signatures in ascending order, each as 8 bytes big-endian; those of one TG
-// (tg_id), or of the whole cfg_build (tg_id NONE). 0 on success, the signature in *sig
+// (tg_id), or of the whole build (tg_id NONE). 0 on success, the signature in *sig
 static int typespace_get_composition_signature(sqlite3 *db, long tg_id, int64_t *sig) {
 
 	sqlite3_stmt	*stmt;

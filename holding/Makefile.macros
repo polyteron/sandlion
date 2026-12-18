@@ -1,4 +1,4 @@
-# sapling: libclang collector for the Sapling schema
+# sandlion: libclang collector for the Sandlion schema
 #
 # LLVM_CONFIG picks the libclang to build against, e.g. make LLVM_CONFIG=llvm-config-18
 # [Claude] macros.cpp reads clang's C++ objects, so it builds with that clang's C++ flags and links
@@ -15,15 +15,15 @@ CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -Iinclude -Idb $(shell 
 LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang -lclang-cpp $(shell $(LLVM_CONFIG) --libs)
 
-OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o link.o db/sql.o
+OBJS		= sandlion.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o link.o db/sql.o
 
 # linked as C++ for macros.o
-sapling: $(OBJS)
+sandlion: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
 # The schema is built into the binary
-db/schema.h: db/sapling.sql
-	cd db && xxd -i -n sapling_sql sapling.sql > schema.h.tmp && mv schema.h.tmp schema.h
+db/schema.h: db/sandlion.sql
+	cd db && xxd -i -n sandlion_sql sandlion.sql > schema.h.tmp && mv schema.h.tmp schema.h
 
 # [Claude] 0.9.0 the build's types.db schema, the same way
 db/types_schema.h: db/types.sql
@@ -31,9 +31,9 @@ db/types_schema.h: db/types.sql
 
 db/sql.o: db/schema.h db/types_schema.h
 
-$(OBJS): include/sapling.h
+$(OBJS): include/collector.h
 
 clean:
-	rm -f sapling $(OBJS) db/schema.h db/types_schema.h
+	rm -f sandlion $(OBJS) db/schema.h db/types_schema.h
 
 .PHONY: clean

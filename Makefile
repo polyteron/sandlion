@@ -1,4 +1,4 @@
-# sandlion: libclang collector for the Sandlion schema ([Claude] 0.9.0 5d was sapling)
+# sandlion: libclang collector for the Sandlion schema
 #
 # LLVM_CONFIG picks the libclang to build against, e.g. make LLVM_CONFIG=llvm-config-18
 # [Claude] the binary carries that clang's library directory as its rpath

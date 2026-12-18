@@ -16,7 +16,7 @@
 // Not modelled yet: shared libraries (N inputs) define nothing here, so a symbol a shared library placed before
 // the archive defines still pulls the member (dynamic phase); weak undefined references pull (weak is not
 // tokenized: every symbol is GLOBAL); common symbols (-fno-common is GCC's default); default versions (foo@@V for
-// foo, .symver is open). An archive outside the cfg_build (-lfoo, no DB) pulls nothing.
+// foo, .symver is open). An archive outside the build (-lfoo, no DB) pulls nothing.
 //
 // archives_pull_members
 // ├── archives_add_object ── db_lookup_tu_of_source, db_lookup_tu_link_symbols, link_state_add_member

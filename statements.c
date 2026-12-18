@@ -331,7 +331,7 @@ static void stmt_add_other(struct stmt_ctx *ctx) {
 //	while do switch	op_a cond; body by containment
 //	case		op_a value, op_b range end (case_range)
 //	goto		op_a label node, resolved after the function is walked
-//	goto_ind return	op_a expr_add ([Claude] 0.9.0 step 6.2)
+//	goto_ind return	op_a expression ([Claude] 0.9.0 step 6.2)
 // [Claude] 0.9.0 step 6.2 not static: a statement expression holds a block (expressions.c)
 // [Claude] 0.9.0 5d a switch: every case hands the statement to its stmt_add_<kind>
 long stmt_add(struct collector *coll, struct function_data *fd, CXCursor cursor, int depth) {

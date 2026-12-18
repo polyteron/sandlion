@@ -35,7 +35,6 @@ if [ ! -f "$PARAMS" ]; then
 	exit 1
 fi
 . "$PARAMS"
-SANDLION_DIR=${SANDLION_DIR:-$SAPLING_DIR}	# [Claude] 0.9.0 5d a params file from before the rename names it SAPLING_DIR
 TG=$PULL_TG
 
 for v in SANDLION_DIR LLVM_CONFIG BUILD_DIR SPEC; do

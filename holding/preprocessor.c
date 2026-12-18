@@ -2,7 +2,7 @@
 #include<glib.h>
 #include<clang-c/Index.h>
 
-#include "sapling.h"
+#include "collector.h"
 
 ////////////////////
 // Every file the TU reads goes into tu_files with the file's version; a file whose hash changed since it was last

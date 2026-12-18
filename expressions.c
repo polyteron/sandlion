@@ -863,6 +863,7 @@ long expr_add_cleanup_call(struct collector *coll, struct function_data *fd, CXC
 	NODE_AT(call).bound_right	= operand;
 	NODE_AT(callee).dtype		= cxtype_get_dtype_or_none(coll, function_type);
 	NODE_AT(callee).bound_right	= callee;
+	NODE_AT(address).op[0]		= operand;		// [Claude] 0.9.0 6 its operand, as expr_set_op gives a written &x
 	NODE_AT(address).bound_right	= operand;		// its type, a pointer to the variable's, is not a clang type here
 	NODE_AT(operand).dtype		= cxtype_get_dtype_or_none(coll, var_type);
 	NODE_AT(operand).bound_right	= operand;

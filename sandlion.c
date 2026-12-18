@@ -683,7 +683,7 @@ static void header_function_free(gpointer data) {
 // [Claude] 0.9.0 step 6.1 in three passes, so every header function's per-TU status is known before any is stored:
 //	1 follow each pending function's references (which queues more), recording the header functions it
 //	  references and whether it references a TU's own row
-//	2 per TU spreads to every header function that references one per TU, until nothing db_exec_count_changes (recursion
+//	2 per TU spreads to every header function that references one per TU, until nothing changes (recursion
 //	  needs nothing more)
 //	3 store each one, per TU or once
 static void referenced_functions_collect(struct collector *coll) {
@@ -989,7 +989,7 @@ static int archive_members_drop_unpulled(struct collector *coll, GHashTable *pul
 }
 
 ////////////////////
-// [Claude] 0.9.0 step 8.2 Whether the TG searches an archive of the cfg_build (an L line without --whole-archive
+// [Claude] 0.9.0 step 8.2 Whether the TG searches an archive of the build (an L line without --whole-archive
 // naming a T of the list): its members are pulled, which needs the archive's database (-D)
 static int tg_has_searched_archives(struct tg_spec *tg) {
 

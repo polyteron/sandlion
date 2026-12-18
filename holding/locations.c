@@ -2,7 +2,7 @@
 #include<glib.h>
 #include<clang-c/Index.h>
 
-#include "sapling.h"
+#include "collector.h"
 
 ////////////////////
 // Extent of a source range in expansion locations

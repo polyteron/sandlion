@@ -58,7 +58,7 @@ int db_step_done(sqlite3 *db, sqlite3_stmt *stmt, const char *what) {
 	sqlite3_reset(stmt);
 
 	if(result != SQLITE_DONE) {
-		fprintf(stderr, "db_insert_function() - cannot add %s: %s\n", what, sqlite3_errmsg(db));
+		fprintf(stderr, "db_step_done() - cannot add %s: %s\n", what, sqlite3_errmsg(db));	// [Claude] 0.9.0 6.0 review: was db_insert_function()
 		return 1;
 	}
 

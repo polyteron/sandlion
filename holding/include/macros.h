@@ -1,4 +1,4 @@
-// [Claude] 0.9.0 holding: include/sapling.h's macro, skipped-range and extent definitions, taken out of the
+// [Claude] 0.9.0 holding: include/collector.h's macro, skipped-range and extent definitions, taken out of the
 // Redwood copy, kept for reuse (macros.cpp, preprocessor.c, locations.c, holding/db/sql_macros.c)
 
 // trees.flags bits
