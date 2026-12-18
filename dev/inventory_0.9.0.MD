@@ -829,7 +829,7 @@ SQLite, GLib, libc).
   db/db_schema.c       134  db_open (TG database), db_open_types
                             (types.db): made from the schema when new,
                             schema version checked when not
-  db/db_store.c       1574  the collector's writes and the lookups it
+  db/db_write.c       1574  (5e: was db_store.c) the collector's writes and the lookups it
                             makes while writing: statement set
                             (db_prepare, db_finalize), files, TUs,
                             trees, entities, types, signatures, TG rows,
@@ -876,3 +876,55 @@ Section 4's findings, resolved:
                              layer no longer calls types.c
 Not done (section 4's design): the intern/store layer between libclang
 and db_*; types.c's *_get_signature still compute and store in one call.
+
+------------------------------------------------------------------------------
+9. STORE LAYER (step 5e)
+------------------------------------------------------------------------------
+Who stored what before 5e, and the cache each kept:
+  file           db_* calls  stores                          cache
+  files.c             7      files, tu_files, TU currency    file_ids,
+                                                             file_hashes,
+                                                             tu_file_ids
+  sandlion.c         14      TUs, functions, trees, bodies,  (header_fns,
+                             params, scopes, initializers    queued, pending:
+                                                             what to collect)
+  entities.c         25      declarations, variables,        rows,
+                             stubs, symbols, locations,      pending_refs
+                             references
+  types.c            16      derived types, prototypes,      struct
+                             records, typedefs, enums,       type_state
+                             signatures, tu_types
+  expressions.c       2      literals                        none
+  tgs.c              12      TG rows (stays: a few rows per run, nothing to
+                             deduplicate)
+store/:
+  store/store.h     struct store (the caches: file ids, file hashes,
+                    CXFile ids, rows by USR, dv/dtype/proto ids), the
+                    structs the libclang side fills (declaration,
+                    variable, symbol, stub, type_row, link), enum
+                    root_type, the store calls
+  store/store.c     store_new, store_free, store_tu_start,
+                    store_tu_finish
+  store/files.c     cxfile_lookup_file_id, path_lookup_file_id,
+                    file_get_current_hash, tu_is_current, tu_file_store
+  store/literals.c  literal_store
+  store/entities.c  location_store, declaration_store,
+                    shared_function_declaration_store, variable_store,
+                    scope_store, symbol_store, entity_set_symbol,
+                    stub_store, builtin_store, reference_store,
+                    row_record, row_lookup
+  store/functions.c tu_store, tu_remove, function_lookup_body,
+                    function_store, function_set_declaration,
+                    param_store, initializer_store
+  store/types.c     derived_type_store, prototype_store,
+                    user_defined_type_lookup, record_store,
+                    typedef_store, enum_store, field_store,
+                    enum_constant_store, typedef_set_chain,
+                    tu_type_store, prototype_lookup_of_dtype,
+                    user_defined_type_lookup_of_dtype,
+                    enum_constant_lookup
+  db/db_signature.c checksum_add_str, checksum_add_int,
+                    signature_finish
+db_* calls left outside db/ and store/: sandlion.c (opening, statement set,
+transactions, archive member lookup, GC, types.db), tgs.c (TG rows),
+link.c (static link), archives.c (archive DBs).
