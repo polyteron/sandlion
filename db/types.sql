@@ -1,13 +1,13 @@
--- [Claude] 0.9.0 types.db: the type space of one build, written by sapling -T after each TG run
+-- [Claude] 0.9.0 types.db: the type space of one build, written by sandlion -T after each TG run
 --
 -- One file per build (the TG list's B directory). Each TG database keeps its own type definitions; this is only
--- the index of them by type signature (type_signatures in db/sapling.sql), and the typespace's own signature.
+-- the index of them by type signature (type_signatures in db/sandlion.sql), and the typespace's own signature.
 -- A TG run replaces that TG's rows and its own composition signature, and clears the typespace signature; the run that finds every TG of the list
 -- (its T lines) indexed computes it. The typespace signature names the typespace: anything built on it is valid
 -- only while it matches.
 
 -- KEY/VALUES
--- schema_version	(SCHEMA_VERSION in include/sapling.h, written when the database is made)
+-- schema_version	(SCHEMA_VERSION in include/collector.h, written when the database is made)
 
 ----------------------------------------
 DROP TABLE IF EXISTS "meta";

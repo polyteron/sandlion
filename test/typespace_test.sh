@@ -1,5 +1,5 @@
 #!/bin/bash
-# [Claude] 0.9.0 typespace test: build sapling, collect a few translation groups of one build, each into its own
+# [Claude] 0.9.0 typespace test: build sandlion, collect a few translation groups of one build, each into its own
 # fresh database, indexing each in one types.db (-T); report the index and the typespace signature, check the
 # signature and each TG's composition signature independently, and check that recollecting a TG leaves them
 # unchanged
@@ -11,11 +11,11 @@
 #	typespace_test.tgs	the TG list of SPEC cut down to TG_NAMES (remade on every run)
 #	typespace_test.N.db	the database of the Nth TG of TG_NAMES (removed and remade on every run)
 #	typespace_test.types.db	the build's types.db (removed and remade on every run)
-#	typespace_test.log	sapling's stderr, every run
+#	typespace_test.log	sandlion's stderr, every run
 #	typespace_test.report	the report, also printed
 #
 # typespace_test.params (shell assignments):
-#	SAPLING_DIR=/path/to/sapling		the Sapling repo (Redwood copy)
+#	SANDLION_DIR=/path/to/sandlion		the Sandlion repo (Redwood copy)
 #	LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config
 #	BUILD_DIR=/path/to/build		directory holding compile_commands.json
 #	ROOT=/path/to/source			project root, files under it are native (default BUILD_DIR)
@@ -30,12 +30,13 @@ LOG=./typespace_test.log
 REPORT=./typespace_test.report
 
 if [ ! -f "$PARAMS" ]; then
-	echo "no $PARAMS in $(pwd); it needs SAPLING_DIR, LLVM_CONFIG, BUILD_DIR, SPEC, TG_NAMES, and optionally ROOT" >&2
+	echo "no $PARAMS in $(pwd); it needs SANDLION_DIR, LLVM_CONFIG, BUILD_DIR, SPEC, TG_NAMES, and optionally ROOT" >&2
 	exit 1
 fi
 . "$PARAMS"
+SANDLION_DIR=${SANDLION_DIR:-$SAPLING_DIR}	# [Claude] 0.9.0 5d a params file from before the rename names it SAPLING_DIR
 
-for v in SAPLING_DIR LLVM_CONFIG BUILD_DIR SPEC TG_NAMES; do
+for v in SANDLION_DIR LLVM_CONFIG BUILD_DIR SPEC TG_NAMES; do
 	if [ -z "${!v}" ]; then
 		echo "$PARAMS: $v is not set" >&2
 		exit 1
@@ -44,12 +45,12 @@ done
 ROOT=${ROOT:-$BUILD_DIR}
 
 # build
-echo "== building $SAPLING_DIR with $LLVM_CONFIG"
-make -C "$SAPLING_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
+echo "== building $SANDLION_DIR with $LLVM_CONFIG"
+make -C "$SANDLION_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
 
 # the TG list, cut down to the B line and the T records (with their O, L and N lines) of TG_NAMES
 echo "== converting $SPEC into $TGS, cut down to TG_NAMES"
-perl "$SAPLING_DIR/tools/barebear_tgs.pl" -i "$SPEC" -o "$TGS.full" || exit 1
+perl "$SANDLION_DIR/tools/barebear_tgs.pl" -i "$SPEC" -o "$TGS.full" || exit 1
 awk -F'\t' -v names="$TG_NAMES" '
 	BEGIN { n = split(names, a, " "); for(i = 1; i <= n; i++) want[a[i]] = 1 }
 	$1 == "B" { print; next }
@@ -77,7 +78,7 @@ for tg in $TG_NAMES; do
 	n=$((n + 1))
 	START=$(date +%s)
 	echo "-- TG $n $tg" >> "$LOG"
-	"$SAPLING_DIR/sapling" -b "$BUILD_DIR" -r "$ROOT" -d "./typespace_test.$n.db" -s "$TGS" -g "$tg" -T "$TYPES" 2>> "$LOG"
+	"$SANDLION_DIR/sandlion" -b "$BUILD_DIR" -r "$ROOT" -d "./typespace_test.$n.db" -s "$TGS" -g "$tg" -T "$TYPES" 2>> "$LOG"
 	STATUS=$?
 	END=$(date +%s)
 	echo "== TG $n $tg: exit status $STATUS, $((END - START)) s; typespace signature $(ts) (NULL until the last TG)"
@@ -134,11 +135,11 @@ FIRST=${TG_NAMES%% *}
 echo "== recollecting $FIRST with -f (expect the same signatures)"
 TG_BEFORE=$(sqlite3 "$TYPES" "SELECT signature FROM build_tgs WHERE v_filepath = '$FIRST';")
 echo "-- recollect $FIRST" >> "$LOG"
-"$SAPLING_DIR/sapling" -b "$BUILD_DIR" -r "$ROOT" -d "./typespace_test.1.db" -s "$TGS" -g "$FIRST" -T "$TYPES" -f 2>> "$LOG"
+"$SANDLION_DIR/sandlion" -b "$BUILD_DIR" -r "$ROOT" -d "./typespace_test.1.db" -s "$TGS" -g "$FIRST" -T "$TYPES" -f 2>> "$LOG"
 echo "exit status $?; typespace before $STORED, after $(ts)"
 echo "$FIRST before $TG_BEFORE, after $(sqlite3 "$TYPES" "SELECT signature FROM build_tgs WHERE v_filepath = '$FIRST';")"
 echo
 
-echo "== sapling errors in $LOG (lines with 'cannot' or ' - '; first 20)"
+echo "== sandlion errors in $LOG (lines with 'cannot' or ' - '; first 20)"
 grep -E 'cannot| - ' "$LOG" | head -20
 } | tee "$REPORT"

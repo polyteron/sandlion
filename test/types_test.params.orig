@@ -1,5 +1,0 @@
-SAPLING_DIR=/path/to/sapling
-LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config
-BUILD_DIR=/path/to/build
-ROOT=/path/to/source
-TUS="src/a.c src/b.c"

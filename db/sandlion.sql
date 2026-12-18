@@ -1,19 +1,16 @@
--- Sapling: source structure for analysis viewing, a subset of the Redwood schema
+-- Sandlion: source structure for analysis viewing, a subset of the Redwood schema
 --
 -- One database per project, every TU of compile_commands.json, or [Claude] with -s/-g one per translation group
 -- (TG): the TUs of that TG's objects. Written by one libclang pass per TU:
--- functions, control nodes with extents, basic blocks and CFG edges, call sites, preprocessor-skipped ranges,
--- macro definitions and uses [Claude], types [Claude], [Claude] 0.9.0 scopes and functions as Redwood has them.
--- Node kinds keep Redwood's numbering.
---
--- Extents are inline: file_id, begin line/col, end line/col; lines and columns are 1-based, clang columns (bytes),
--- the end is the position just past the last character.
--- A node or block that comes from a macro expansion carries the expansion location.
+-- functions, statement and expression trees, basic blocks and CFG edges, types [Claude], [Claude] 0.9.0 scopes,
+-- declarations, variables and symbols as Redwood has them. Node kinds keep Redwood's numbering.
+-- [Claude] 0.9.0 Skipped ranges and macro definitions and uses are in holding (holding/db/macros.sql): scanbear's,
+-- kept for reuse. Locations are in source_locations, for mapping structure back to text, never identity.
 
 -- PRAGMA foreign_keys = ON
 
 -- KEY/VALUES
--- schema_version	(SCHEMA_VERSION in include/sapling.h, written when the database is made) [Claude]
+-- schema_version	(SCHEMA_VERSION in include/collector.h, written when the database is made) [Claude]
 -- clang_version
 -- compile_db		(path of compile_commands.json)
 -- collector_version
@@ -139,20 +136,7 @@ CREATE TABLE "tu_files" (
 
 -- PREPROCESSOR ----------------------------------------------------
 
--- Ranges the preprocessor skipped in a TU (clang_getSkippedRanges), per file; kept only for the files a TU
--- stored definitions from, so a header's ranges are stored by the TU that collected its definitions
-----------------------------------------
-DROP TABLE IF EXISTS "skipped_ranges";
-----------------------------------------
-CREATE TABLE "skipped_ranges" (
-	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	begin_line	INTEGER NOT NULL,
-	begin_col	INTEGER NOT NULL,
-	end_line	INTEGER NOT NULL,
-	end_col		INTEGER NOT NULL
-) STRICT;
-CREATE INDEX "skipped_ranges_file" ON "skipped_ranges" (file_id, tu_id);
+
 
 
 -- STRUCTURE -------------------------------------------------------
@@ -318,8 +302,10 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
 --	construct		elements by containment, in order (designators are not recorded)
 --	stmt_expr		its block by containment
 --	label_addr		op_a label node
---	int_lit char_lit	op_a numeric_literals row; float_lit the same, the double's bits as the integer
---	str_lit			op_a string_literals row (raw_literals when libclang cannot evaluate it: its spelling)
+--	int_lit char_lit	op_a the value ([Claude] 0.9.0 step 8d, an unsigned one's bits); float_lit the double's
+--				bits; NULL when libclang cannot evaluate it
+--	str_lit			op_a raw_literals row (its bytes; [Claude] 0.9.0 its spelling when they cannot be
+--				decoded, as for a wide string)
 --	var_ref func_ref	op_a the variables or functions row: the TU's own, a header static variable, a header
 --				function, a local; a stub for what the TU only declares. In an entity-space tree an
 --				external one is always its stub (the body is every TU's); static link moves it
@@ -342,40 +328,19 @@ CREATE TABLE "trees" (
         op_b		INTEGER,
         op_c		INTEGER,
         bound_right     INTEGER NOT NULL,
-        "depth"         INTEGER NOT NULL,
-
-	-- extent
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	begin_line	INTEGER NOT NULL,
-	begin_col	INTEGER NOT NULL,
-	end_line	INTEGER NOT NULL,
-	end_col		INTEGER NOT NULL,
-	-- bits:
-	--	0	from_macro	extent is the macro expansion location
-	flags		INTEGER NOT NULL DEFAULT 0
+        "depth"         INTEGER NOT NULL
+	-- [Claude] 0.9.0 no location: a node is its id. A function body's extent is its defining declaration's
+	-- (src_loc_id .. src_range_end), a node's owner the nearest depth-0 root at or before it. The per-node extent
+	-- columns and from_macro flag are in holding (holding/locations.c)
 ) STRICT;
-CREATE INDEX "trees_extent" ON "trees" (file_id, begin_line);
 
 -- [Claude] 0.9.0 step 6.2 Redwood's literal tables. Departure: UNIQUE(value), one row per distinct value
 ----------------------------------------
-DROP TABLE IF EXISTS "numeric_literals";
-----------------------------------------
-CREATE TABLE "numeric_literals" (
-	id	INTEGER PRIMARY KEY,
-	value	INTEGER NOT NULL UNIQUE
-) STRICT;
-
-----------------------------------------
-DROP TABLE IF EXISTS "string_literals";
-----------------------------------------
-CREATE TABLE "string_literals" (
-	id	INTEGER PRIMARY KEY,
-	value	TEXT NOT NULL UNIQUE
-) STRICT;
-
-----------------------------------------
 DROP TABLE IF EXISTS "raw_literals";
 ----------------------------------------
+-- [Claude] 0.9.0 step 8d every literal that does not fit a node's operand: a string's bytes (a NUL in them
+-- included); later values wider than 64 bits (long double, __int128, _Float128) and packed arrays. The node's kind
+-- and dtype_id say how to read it (a string's element type: char, char16_t, char32_t, wchar_t)
 CREATE TABLE "raw_literals" (
 	id	INTEGER PRIMARY KEY,
 	value	BLOB NOT NULL UNIQUE
@@ -1016,118 +981,3 @@ CREATE TABLE "cfg_edges" (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX "cfg_edges_function" ON "cfg_edges" (function_id);
 CREATE INDEX "cfg_edges_dest" ON "cfg_edges" (dest_id);
-
--- MACROS ----------------------------------------------------------
--- [Claude] 0.8.8
---
--- A definition is stored once: its parameters and its body token by token. A body token that is a parameter
--- carries the parameter's position and how the argument goes in (substitution site); a body token that names
--- a macro carries the definition it resolved to (macro site). A nested invocation's arguments are the body
--- tokens that follow its site, so they are part of the definition.
--- A use is an invocation written in a source file: its extent and its arguments as written. Nothing is stored
--- for the expansions inside it; expanding a use substitutes its arguments into its definition, then expands
--- the macro sites of the result the same way, recursively through the definitions.
-
-----------------------------------------
-DROP TABLE IF EXISTS "e_macro_subst";
-----------------------------------------
-CREATE TABLE "e_macro_subst" (
-	id	INTEGER PRIMARY KEY,
-	label	TEXT NOT NULL
-) STRICT;
-----------
-INSERT INTO "e_macro_subst" (id, label) VALUES
-	(0, 'none'),		-- not a parameter
-	(1, 'plain'),		-- the argument, macro-expanded first
-	(2, 'stringize'),	-- after #: the argument's text as written, as a string literal
-	(3, 'paste');		-- beside ##: the argument's tokens as written, then pasted
-
--- Keyed by where the name sits in the #define, plus a hash of the definition, so a definition that changes
--- in place is a new row; a builtin (__COUNTER__, __LINE__, __FILE__ ...) is on <built-in> (file 0) at 0:0,
--- with no parameters or tokens; a definition from the command line (-D) is on <built-in> at its line there
-----------------------------------------
-DROP TABLE IF EXISTS "macros";
-----------------------------------------
-CREATE TABLE "macros" (
-	id		INTEGER PRIMARY KEY,
-	name		TEXT NOT NULL,
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	line		INTEGER NOT NULL,
-	col		INTEGER NOT NULL,
-	-- bits:
-	--	0	function_like	takes arguments
-	--	1	variadic	the last parameter takes the rest of the arguments (__VA_ARGS__, or GNU name...)
-	--	2	builtin		supplied by the compiler, no body
-	flags		INTEGER NOT NULL DEFAULT 0,
-	-- SHA1 of the flags, parameter names and body tokens
-	hash		BLOB NOT NULL,
-
-	UNIQUE(file_id, line, col, name, hash)
-) STRICT;
-
--- Parameter names in order, from 1; a variadic macro's last one is __VA_ARGS__ or its GNU name
-----------------------------------------
-DROP TABLE IF EXISTS "macro_params";
-----------------------------------------
-CREATE TABLE "macro_params" (
-	macro_id	INTEGER NOT NULL REFERENCES macros(id),
-	pos		INTEGER NOT NULL,
-	name		TEXT NOT NULL,
-	PRIMARY KEY (macro_id, pos)
-) WITHOUT ROWID, STRICT;
-
--- The body, one row per token from 0. # and ## stay as tokens of their own: a stringize site follows its #,
--- paste operands sit either side of their ##
-----------------------------------------
-DROP TABLE IF EXISTS "macro_tokens";
-----------------------------------------
-CREATE TABLE "macro_tokens" (
-	macro_id	INTEGER NOT NULL REFERENCES macros(id),
-	pos		INTEGER NOT NULL,
-	text		TEXT NOT NULL,
-	-- bits:
-	--	0	space		whitespace before the token in the definition
-	flags		INTEGER NOT NULL DEFAULT 0,
-	-- substitution site: the parameter's position (from 1) and kind; 0 and none for other tokens
-	param_pos	INTEGER NOT NULL DEFAULT 0,
-	e_subst		INTEGER NOT NULL DEFAULT 0 REFERENCES e_macro_subst(id),
-	-- macro site: the definition the name resolved to where the macro was first used; NULL for other tokens.
-	-- A function-like macro's name only expands when ( follows it, and a macro's own name in its body
-	-- never expands
-	site_id		INTEGER REFERENCES macros(id),
-	PRIMARY KEY (macro_id, pos)
-) WITHOUT ROWID, STRICT;
-CREATE INDEX "macro_tokens_site" ON "macro_tokens" (site_id) WHERE site_id IS NOT NULL;
-
--- Invocations written in a source file: the extent runs from the macro name through the closing parenthesis
--- of its arguments. Kept, like skipped_ranges, for the TU's own file and the files it stored definitions from,
--- once per file. An invocation inside another one's arguments is a use of its own
-----------------------------------------
-DROP TABLE IF EXISTS "macro_uses";
-----------------------------------------
-CREATE TABLE "macro_uses" (
-	id		INTEGER PRIMARY KEY,
-	tu_id		INTEGER NOT NULL REFERENCES translation_units(id),
-	macro_id	INTEGER NOT NULL REFERENCES macros(id),
-
-	-- extent
-	file_id		INTEGER NOT NULL REFERENCES files(id),
-	begin_line	INTEGER NOT NULL,
-	begin_col	INTEGER NOT NULL,
-	end_line	INTEGER NOT NULL,
-	end_col		INTEGER NOT NULL
-) STRICT;
-CREATE INDEX "macro_uses_extent" ON "macro_uses" (file_id, begin_line);
-CREATE INDEX "macro_uses_macro" ON "macro_uses" (macro_id);
-
--- A use's arguments as written, from 1; a variadic macro's last argument holds the rest, commas included;
--- a variadic argument left out has no row
-----------------------------------------
-DROP TABLE IF EXISTS "macro_args";
-----------------------------------------
-CREATE TABLE "macro_args" (
-	use_id		INTEGER NOT NULL REFERENCES macro_uses(id),
-	pos		INTEGER NOT NULL,
-	text		TEXT NOT NULL,
-	PRIMARY KEY (use_id, pos)
-) WITHOUT ROWID, STRICT;

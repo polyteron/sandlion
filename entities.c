@@ -2,62 +2,64 @@
 //
 // Declarations are kept only for what is defined or referenced. A function's locals are in its function scope
 // (the outermost block's, with the parameters, as C11 has it) or in a block scope; a block gets a scope only when
-// it binds variables, as GCC keeps its BLOCKs. bind_id is the block node that bounds an automatic variable's
+// it binds variables, as GCC keeps its BLOCKs. db_bind_id is the block node that bounds an automatic variable's
 // lifetime (GCC's BIND_EXPR), 0 for a variable not bound to a block; e_store_class gives its storage space.
 //
-// declare ── location_of ── sql_location
-//         └─ sql_insert_declaration
+// decl_add ── location_resolve_id ── db_resolve_location
+//         └─ db_insert_declaration
 // store_class
-// collect_variable
-// ├── type_of_decl
-// ├── store_class
-// ├── location_of
-// ├── sql_find_shared_var_decl
-// ├── declare
-// ├── sql_insert_variable
-// └── sql_set_declaration_definition
-// shared_function_declaration [Claude] 0.9.0 step 6.1
-// ├── location_of
-// ├── sql_find_shared_func_decl
-// └── declare
-// collect_locals
-// ├── decl_binds ── var_visitor
-// ├── sql_scope
-// └── collect_variable (local_visitor)
-// define_symbol [Claude] 0.9.0 stage 3
-// ├── link_name
-// ├── symbol_type
-// ├── symbol_visibility
-// ├── sql_symbol
-// └── sql_set_entity_symbol
-// resolve_references [Claude] 0.9.0 step 6.3
-// ├── field_visitor
-// ├── type_id
-// ├── sql_named_of_dtype / sql_enum_constant / sql_set_reference
-// └── reference_row
+// variable_collect
+// ├── get_dtype_from_decl
+// ├── cursor_get_store_class
+// ├── location_resolve_id
+// ├── db_lookup_shared_var_decl
+// ├── decl_add
+// ├── db_insert_variable
+// └── db_set_declaration_definition
+// shared_function_resolve_declaration [Claude] 0.9.0 step 6.1
+// ├── location_resolve_id
+// ├── db_lookup_shared_func_decl
+// └── decl_add
+// locals_collect
+// ├── decl_stmt_has_variable ── visit_var_decl
+// ├── db_resolve_scope
+// └── variable_collect (visit_local)
+// symbol_define [Claude] 0.9.0 stage 3
+// ├── cursor_get_link_name
+// ├── cursor_get_symbol_type
+// ├── cursor_get_symbol_visibility
+// ├── db_resolve_symbol
+// └── db_set_entity_symbol
+// references_resolve [Claude] 0.9.0 step 6.3
+// ├── visit_field
+// ├── get_dtype_from_cxtype
+// ├── db_lookup_user_defined_type_of_dtype / db_lookup_enum_constant / db_set_reference
+// └── reference_resolve_row
 //     ├── row_lookup
-//     ├── collect_builtin
+//     ├── cursor_is_builtin
+//     ├── builtin_collect
 //     │   ├── row_lookup / row_record
-//     │   ├── sql_prototype_of / type_of_decl
-//     │   └── sql_find_builtin / sql_insert_stub_function
-//     └── collect_stub
-// collect_stub [Claude] 0.9.0 stage 3
-// ├── link_name, symbol_type, symbol_visibility, sql_symbol
-// ├── location_of, type_of_decl, sql_prototype_of
-// ├── sql_find_stub
-// ├── declare
-// ├── sql_insert_stub_function / sql_insert_variable, sql_set_entity_symbol
-// └── sql_set_declaration_definition
+//     │   ├── db_lookup_prototype_of_dtype / get_dtype_from_decl
+//     │   └── db_lookup_builtin / db_insert_stub_function
+//     └── stub_collect
+// stub_collect [Claude] 0.9.0 stage 3
+// ├── cursor_get_link_name, cursor_get_symbol_type, cursor_get_symbol_visibility, db_resolve_symbol
+// ├── location_resolve_id, get_dtype_from_decl, db_lookup_prototype_of_dtype
+// ├── db_lookup_stub
+// ├── decl_add
+// ├── db_insert_stub_function / db_insert_variable, db_set_entity_symbol
+// └── db_set_declaration_definition
 
 #include<stdio.h>
+#include<string.h>
 #include<glib.h>
 #include<clang-c/Index.h>
 
-#include "sapling.h"
+#include "collector.h"
 
 ////////////////////
 // source_locations id of a location, by its expansion location; NONE outside any file
-static long location_of(struct collector *coll, CXSourceLocation location) {
+static long location_resolve_id(struct collector *coll, CXSourceLocation location) {
 
 	CXFile		file;
 	unsigned int	line, col, offset;
@@ -66,39 +68,42 @@ static long location_of(struct collector *coll, CXSourceLocation location) {
 	if(file == NULL)
 		return NONE;
 
-	return sql_location(coll, file_id_for(coll, file), line, col);
+	return db_resolve_location(coll, cxfile_lookup_file_id(coll, file), line, col);
 }
 
 ////////////////////
 // A declaration of a cursor: declaration_kinds id, scope (NONE in entity space), definition (NONE for none yet);
 // its location is the cursor's, its range end the end of the cursor's extent. NONE when it cannot be added
-long declare(struct collector *coll, int kind, CXCursor cursor, long scope_id, long definition_id) {
+long decl_add(struct collector *coll, int kind, CXCursor cursor, long scope_id, long definition_id) {
 
-	long loc = location_of(coll, clang_getCursorLocation(cursor));
-	long end = location_of(coll, clang_getRangeEnd(clang_getCursorExtent(cursor)));
+	long loc = location_resolve_id(coll, clang_getCursorLocation(cursor));
+	long end = location_resolve_id(coll, clang_getRangeEnd(clang_getCursorExtent(cursor)));
 
 	if(loc == NONE)
 		loc = 0;
 
-	return sql_insert_declaration(coll, kind, definition_id, scope_id, loc, end);
+	return db_insert_declaration(coll, kind, definition_id, scope_id, loc, end);
 }
+
+// [Claude] 0.9.0 5b e_store_class ids by libclang storage class: 1 register, 2 static, 3 extern; 0 (none) for the
+// rest
+static const int store_classes[CX_SC_Register + 1] = {
+	[CX_SC_Register]	= 1,
+	[CX_SC_Static]		= 2,
+	[CX_SC_Extern]		= 3
+};
 
 ////////////////////
 // e_store_class of a variable: storage class, thread-local ones apart (GCC: TREE_STATIC, DECL_EXTERNAL,
 // DECL_THREAD_LOCAL_P)
-int store_class(CXCursor cursor) {
+int cursor_get_store_class(CXCursor cursor) {
 
 	enum CX_StorageClass sc = clang_Cursor_getStorageClass(cursor);
 
 	if(clang_getCursorTLSKind(cursor) != CXTLS_None)
 		return sc == CX_SC_Static ? 6 : sc == CX_SC_Extern ? 7 : 4;
 
-	switch(sc) {
-		case CX_SC_Register:	return 1;
-		case CX_SC_Static:	return 2;
-		case CX_SC_Extern:	return 3;
-		default:		return 0;
-	}
+	return sc >= 0 && sc <= CX_SC_Register ? store_classes[sc] : 0;
 }
 
 ////////////////////
@@ -106,27 +111,28 @@ int store_class(CXCursor cursor) {
 // (shared by the TUs that use it, definition_id NULL) while each TU has its own row (its own object).
 // Returns the variables id, NONE when it cannot be added
 // [Claude] 0.9.0 step 6.2 init_id: the initializer's tree node id, NONE for none
-long collect_variable(struct collector *coll, CXCursor cursor, long scope_id, long bind, int shared, long init_id) {
+long variable_collect(struct collector *coll, CXCursor cursor, long scope_id, long bind, int shared, long init_id) {
 
 	CXString	cxname = clang_getCursorSpelling(cursor);
 	const char	*name = clang_getCString(cxname);
-	long		dtype_id = type_of_decl(coll, cursor);
+	long		dtype_id = get_dtype_from_decl(coll, cursor);
 	long		decl = NONE, var;
 
 	if(shared) {
-		long loc = location_of(coll, clang_getCursorLocation(cursor));
+		long loc = location_resolve_id(coll, clang_getCursorLocation(cursor));
 		if(loc != NONE)
-			decl = sql_find_shared_var_decl(coll, loc, dtype_id, name);
+			decl = db_lookup_shared_var_decl(coll, loc, dtype_id, name);
+
 		if(decl == NONE)
-			decl = declare(coll, DK_variable, cursor, NONE, NONE);
+			decl = decl_add(coll, DK_variable, cursor, NONE, NONE);
 	}
 	else {
-		decl = declare(coll, DK_variable, cursor, scope_id, NONE);
+		decl = decl_add(coll, DK_variable, cursor, scope_id, NONE);
 	}
 
-	var = (decl == NONE) ? NONE : sql_insert_variable(coll, decl, dtype_id, scope_id, name, bind, store_class(cursor), init_id);
+	var = (decl == NONE) ? NONE : db_insert_variable(coll, decl, dtype_id, scope_id, name, bind, cursor_get_store_class(cursor), init_id);
 	if(var != NONE && !shared)
-		sql_set_declaration_definition(coll, decl, var);
+		db_set_declaration_definition(coll, decl, var);
 
 	clang_disposeString(cxname);
 
@@ -137,21 +143,22 @@ long collect_variable(struct collector *coll, CXCursor cursor, long scope_id, lo
 // [Claude] 0.9.0 step 6.1 The declaration of a header function stored per TU: entity space, shared by every TU's
 // copy, with no definition (each TU's row points at it), as a header static variable's; NONE when it cannot be
 // added
-long shared_function_declaration(struct collector *coll, CXCursor cursor, long prototype_id, const char *name) {
+long shared_function_resolve_declaration(struct collector *coll, CXCursor cursor, long prototype_id, const char *name) {
 
-	long loc = location_of(coll, clang_getCursorLocation(cursor));
+	long loc = location_resolve_id(coll, clang_getCursorLocation(cursor));
 	long decl = NONE;
 
 	if(loc != NONE)
-		decl = sql_find_shared_func_decl(coll, loc, prototype_id, name);
+		decl = db_lookup_shared_func_decl(coll, loc, prototype_id, name);
+
 	if(decl == NONE)
-		decl = declare(coll, DK_function, cursor, NONE, NONE);
+		decl = decl_add(coll, DK_function, cursor, NONE, NONE);
 
 	return decl;
 }
 
 ////////////////////
-static enum CXChildVisitResult var_visitor(CXCursor cursor, CXCursor parent, CXClientData data) {
+static enum CXChildVisitResult visit_var_decl(CXCursor cursor, CXCursor parent, CXClientData data) {
 
 	if(clang_getCursorKind(cursor) == CXCursor_VarDecl) {
 		*(int *) data = 1;
@@ -163,11 +170,11 @@ static enum CXChildVisitResult var_visitor(CXCursor cursor, CXCursor parent, CXC
 
 ////////////////////
 // Whether a declaration statement declares a variable (it can declare only types)
-static int decl_binds(CXCursor decl_stmt) {
+static int decl_stmt_has_variable(CXCursor decl_stmt) {
 
 	int binds = 0;
 
-	clang_visitChildren(decl_stmt, &var_visitor, &binds);
+	clang_visitChildren(decl_stmt, &visit_var_decl, &binds);
 
 	return binds;
 }
@@ -182,12 +189,12 @@ struct local_visit {
 };
 
 ////////////////////
-static enum CXChildVisitResult local_visitor(CXCursor cursor, CXCursor parent, CXClientData data) {
+static enum CXChildVisitResult visit_local(CXCursor cursor, CXCursor parent, CXClientData data) {
 
 	struct local_visit *visit = data;
 
 	if(clang_getCursorKind(cursor) == CXCursor_VarDecl) {
-		int  sc = store_class(cursor);
+		int  sc = cursor_get_store_class(cursor);
 		long bind = (sc == 0 || sc == 1) ? visit->block_node : 0;
 		long init = NONE;
 
@@ -198,7 +205,7 @@ static enum CXChildVisitResult local_visitor(CXCursor cursor, CXCursor parent, C
 				init = visit->base + site->node;
 		}
 		// [Claude] 0.9.0 step 6.3 recorded for the references to fill in
-		row_record(visit->coll, "U:", cursor, collect_variable(visit->coll, cursor, visit->scope_id, bind, 0, init));
+		row_record(visit->coll, "U:", cursor, variable_collect(visit->coll, cursor, visit->scope_id, bind, 0, init));
 	}
 
 	return CXChildVisit_Continue;
@@ -208,7 +215,7 @@ static enum CXChildVisitResult local_visitor(CXCursor cursor, CXCursor parent, C
 // The locals of a stored function, from its tree (nodes in pre-order, a node's subtree runs to its bound_right).
 // A declaration belongs to its nearest enclosing block or for (a for's init declaration binds in the for); the
 // body's own block is the function scope. base is the function's tree_id: a node's id is base + its index
-void collect_locals(struct collector *coll, struct function_data *fd, long function_scope, long base) {
+void locals_collect(struct collector *coll, struct function_data *fd, long function_scope, long base) {
 
 	unsigned int	n = fd->nodes->len;
 	long		*owner = g_new(long, n);		// decl node -> its container, NONE for other nodes
@@ -226,7 +233,7 @@ void collect_locals(struct collector *coll, struct function_data *fd, long funct
 			top--;
 
 		owner[i] = NONE;
-		if(NODE(i).kind == TK_decl && top > 0 && decl_binds(NODE(i).cursor)) {
+		if(NODE(i).kind == TK_decl && top > 0 && decl_stmt_has_variable(NODE(i).cursor)) {
 			owner[i] = stack[top - 1];
 			binds[owner[i]] = 1;
 		}
@@ -248,9 +255,10 @@ void collect_locals(struct collector *coll, struct function_data *fd, long funct
 		if(i == 0)
 			scope[i] = function_scope;
 		else if(binds[i])
-			scope[i] = sql_scope(coll, outer, ST_block, base + i);
+			scope[i] = db_resolve_scope(coll, outer, ST_block, base + i);
 		else
 			scope[i] = outer;
+
 		stack[top++] = i;
 	}
 
@@ -260,7 +268,7 @@ void collect_locals(struct collector *coll, struct function_data *fd, long funct
 			continue;
 
 		struct local_visit visit = { coll, scope[owner[i]], base + owner[i], fd, base };
-		clang_visitChildren(NODE(i).cursor, &local_visitor, &visit);
+		clang_visitChildren(NODE(i).cursor, &visit_local, &visit);
 	}
 
 #undef CONTAINER
@@ -277,7 +285,7 @@ void collect_locals(struct collector *coll, struct function_data *fd, long funct
 ////////////////////
 // [Claude] 0.9.0 stage 3 The link name of a function or variable, g_free() it: the name the linker sees, an asm
 // label applied (libclang marks a label that skips the platform's prefix with a leading \\1, dropped here)
-static char * link_name(CXCursor cursor) {
+static char * cursor_get_link_name(CXCursor cursor) {
 
 	CXString	cxname = clang_Cursor_getMangling(cursor);
 	const char	*name = clang_getCString(cxname);
@@ -296,41 +304,47 @@ static char * link_name(CXCursor cursor) {
 
 ////////////////////
 // [Claude] 0.9.0 stage 3 e_sym_type: FUNC for a function, TLS for a thread-local variable, OBJECT otherwise
-static int symbol_type(CXCursor cursor) {
+static int cursor_get_symbol_type(CXCursor cursor) {
 
 	if(clang_getCursorKind(cursor) == CXCursor_FunctionDecl)
 		return 2;
+
 	if(clang_getCursorTLSKind(cursor) != CXTLS_None)
 		return 6;
 
 	return 1;
 }
 
+// [Claude] 0.9.0 5b e_sym_visibility ids by libclang visibility: 2 hidden, 3 protected; 0 (default) for the rest
+static const int symbol_visibilities[CXVisibility_Default + 1] = {
+	[CXVisibility_Hidden]		= 2,
+	[CXVisibility_Protected]	= 3
+};
+
 ////////////////////
 // [Claude] 0.9.0 stage 3 e_sym_visibility of a declaration's visibility attribute
-static int symbol_visibility(CXCursor cursor) {
+static int cursor_get_symbol_visibility(CXCursor cursor) {
 
-	switch(clang_getCursorVisibility(cursor)) {
-		case CXVisibility_Hidden:	return 2;
-		case CXVisibility_Protected:	return 3;
-		default:			return 0;
-	}
+	enum CXVisibilityKind visibility = clang_getCursorVisibility(cursor);
+
+	return visibility >= 0 && visibility <= CXVisibility_Default ? symbol_visibilities[visibility] : 0;
 }
 
 ////////////////////
 // [Claude] 0.9.0 stage 3 The symbol of a function or variable the TU defines, when it has external linkage: in the
 // TU's scope (an object file's .symtab), bound to its row
-void define_symbol(struct collector *coll, CXCursor cursor, long entity_id) {
+void symbol_define(struct collector *coll, CXCursor cursor, long entity_id) {
 
 	if(entity_id == NONE || clang_getCursorLinkage(cursor) != CXLinkage_External)
 		return;
 
 	int	kind = clang_getCursorKind(cursor) == CXCursor_FunctionDecl ? DK_function : DK_variable;
-	char	*name = link_name(cursor);
-	long	symbol = sql_symbol(coll, name, coll->tu_scope_id, entity_id, symbol_type(cursor), 1, symbol_visibility(cursor));
+	char	*name = cursor_get_link_name(cursor);
+	long	symbol = db_resolve_symbol(coll, name, coll->tu_scope_id, entity_id, cursor_get_symbol_type(cursor), 1, cursor_get_symbol_visibility(cursor));
 
 	if(symbol != NONE)
-		sql_set_entity_symbol(coll, kind, entity_id, symbol);
+		db_set_entity_symbol(coll, kind, entity_id, symbol);
+
 	g_free(name);
 
 	return;
@@ -343,7 +357,7 @@ void define_symbol(struct collector *coll, CXCursor cursor, long entity_id) {
 // Once per TU; none for a compiler builtin
 // [Claude] 0.9.0 step 6.3 returns the stub's id (NONE for a builtin or one that cannot be added), recorded as
 // "S:" for the references to fill in
-long collect_stub(struct collector *coll, CXCursor cursor) {
+long stub_collect(struct collector *coll, CXCursor cursor) {
 
 	CXCursor	canonical = clang_getCanonicalCursor(cursor);
 	CXString	cxusr = clang_getCursorUSR(canonical);
@@ -352,11 +366,8 @@ long collect_stub(struct collector *coll, CXCursor cursor) {
 	clang_disposeString(cxusr);
 
 	// [Claude] a compiler builtin (__builtin_fabs, __builtin_va_start) is no symbol: the compiler expands it, and its
-	// implicit declaration sits at each TU's first use
-	CXString cxspell = clang_getCursorSpelling(canonical);
-	int builtin = g_str_has_prefix(clang_getCString(cxspell), "__builtin_");
-	clang_disposeString(cxspell);
-	if(builtin) {
+	// implicit declaration sits at each TU's first use ([Claude] 0.9.0 step 8: cursor_is_builtin, __atomic_*, __sync_* too)
+	if(cursor_is_builtin(canonical)) {
 		g_free(key);
 		return NONE;
 	}
@@ -368,36 +379,37 @@ long collect_stub(struct collector *coll, CXCursor cursor) {
 	g_hash_table_add(coll->queued, key);
 
 	int		kind = clang_getCursorKind(canonical) == CXCursor_FunctionDecl ? DK_function : DK_variable;
-	char		*lname = link_name(canonical);
-	long		symbol = sql_symbol(coll, lname, coll->module_scope_id, NONE, symbol_type(canonical), 1,
-				symbol_visibility(canonical));
-	long		loc = location_of(coll, clang_getCursorLocation(canonical));
-	long		dtype_id = type_of_decl(coll, canonical);
-	long		type_id = kind == DK_function ? sql_prototype_of(coll, dtype_id) : dtype_id;
+	char		*lname = cursor_get_link_name(canonical);
+	long		symbol = db_resolve_symbol(coll, lname, coll->module_scope_id, NONE, cursor_get_symbol_type(canonical), 1,
+				cursor_get_symbol_visibility(canonical));
+	long		loc = location_resolve_id(coll, clang_getCursorLocation(canonical));
+	long		dtype_id = get_dtype_from_decl(coll, canonical);
+	long		type_id = kind == DK_function ? db_lookup_prototype_of_dtype(coll, dtype_id) : dtype_id;
 	CXString	cxname = clang_getCursorSpelling(canonical);
 
 	g_free(lname);
-	long found = (symbol == NONE || loc == NONE) ? NONE : sql_find_stub(coll, kind, symbol, loc, type_id);
+	long found = (symbol == NONE || loc == NONE) ? NONE : db_lookup_stub(coll, kind, symbol, loc, type_id);
 	if(symbol == NONE || loc == NONE || found != NONE) {
 		row_record(coll, "S:", canonical, found);
 		clang_disposeString(cxname);
 		return found;
 	}
 
-	long decl = declare(coll, kind, canonical, NONE, NONE);
+	long decl = decl_add(coll, kind, canonical, NONE, NONE);
 	long stub = NONE;
 
 	if(decl != NONE && kind == DK_function) {
 		int flags = clang_isFunctionTypeVariadic(clang_getCursorType(canonical)) ? FN_VARIADIC : 0;
-		stub = sql_insert_stub_function(coll, type_id, decl, symbol, clang_getCString(cxname), flags);
+		stub = db_insert_stub_function(coll, type_id, decl, symbol, clang_getCString(cxname), flags);
 	}
 	else if(decl != NONE) {
-		stub = sql_insert_variable(coll, decl, dtype_id, NONE, clang_getCString(cxname), 0, store_class(canonical), NONE);
+		stub = db_insert_variable(coll, decl, dtype_id, NONE, clang_getCString(cxname), 0, cursor_get_store_class(canonical), NONE);
 		if(stub != NONE)
-			sql_set_entity_symbol(coll, DK_variable, stub, symbol);
+			db_set_entity_symbol(coll, DK_variable, stub, symbol);
 	}
 	if(stub != NONE)
-		sql_set_declaration_definition(coll, decl, stub);
+		db_set_declaration_definition(coll, decl, stub);
+
 	row_record(coll, "S:", canonical, stub);
 
 	clang_disposeString(cxname);
@@ -415,6 +427,7 @@ void row_record(struct collector *coll, const char *prefix, CXCursor cursor, lon
 
 	if(id != NONE && usr && *usr)
 		g_hash_table_replace(coll->rows, g_strconcat(prefix, usr, NULL), GSIZE_TO_POINTER((gsize) id));
+
 	clang_disposeString(cxusr);
 }
 
@@ -429,6 +442,7 @@ long row_lookup(struct collector *coll, const char *prefix, CXCursor cursor) {
 
 	if(g_hash_table_lookup_extended(coll->rows, key, NULL, &value))
 		id = (long) GPOINTER_TO_SIZE(value);
+
 	g_free(key);
 	clang_disposeString(cxusr);
 
@@ -437,14 +451,14 @@ long row_lookup(struct collector *coll, const char *prefix, CXCursor cursor) {
 
 ////////////////////
 // [Claude] 0.9.0 step 6.3 A field's index in its record: its place among the fields clang_Type_visitFields gives,
-// the implicit field of an anonymous struct or union member counted, as types.c numbers them (store_field)
+// the implicit field of an anonymous struct or union member counted, as types.c numbers them (field_store)
 struct field_count {
 	CXCursor	field;
 	int		idx;
 	int		found;
 };
 
-static enum CXVisitorResult field_visitor(CXCursor cursor, CXClientData data) {
+static enum CXVisitorResult visit_field(CXCursor cursor, CXClientData data) {
 
 	struct field_count *fc = data;
 
@@ -458,11 +472,36 @@ static enum CXVisitorResult field_visitor(CXCursor cursor, CXClientData data) {
 }
 
 ////////////////////
+// [Claude] 0.9.0 step 8 Whether a function declaration is a compiler builtin: a __builtin_ name, or a declaration
+// nobody wrote. Clang declares a builtin implicitly at its first use (__atomic_thread_fence, __sync_synchronize):
+// that declaration's extent is the name alone, where any written declaration's runs from its type. (An undeclared
+// function is an error in C99 and later, so nothing else is declared implicitly.)
+int cursor_is_builtin(CXCursor decl) {
+
+	CXString	cxname = clang_getCursorSpelling(decl);
+	const char	*name = clang_getCString(cxname);
+	size_t		len = strlen(name);
+	int		builtin = g_str_has_prefix(name, "__builtin_");
+	CXSourceRange	extent = clang_getCursorExtent(decl);
+	unsigned int	start, end, at;
+
+	clang_disposeString(cxname);
+	if(builtin || clang_getCursorKind(decl) != CXCursor_FunctionDecl)
+		return builtin;
+
+	clang_getSpellingLocation(clang_getRangeStart(extent), NULL, NULL, NULL, &start);
+	clang_getSpellingLocation(clang_getRangeEnd(extent), NULL, NULL, NULL, &end);
+	clang_getSpellingLocation(clang_getCursorLocation(decl), NULL, NULL, NULL, &at);
+
+	return len > 0 && start == at && end - start == len;
+}
+
+////////////////////
 // [Claude] 0.9.0 step 6.3 A compiler builtin's row (__builtin_expect, __builtin___memcpy_chk): a function as GCC has
 // it (a FUNCTION_DECL of a builtin class), entity space, one per name and prototype, flagged FN_BUILTIN, with no
 // tree, no symbol (the compiler expands it, nothing links to it) and no declaration (it is written nowhere).
 // Recorded as "B:"
-static long collect_builtin(struct collector *coll, CXCursor cursor) {
+static long builtin_collect(struct collector *coll, CXCursor cursor) {
 
 	CXCursor	canonical = clang_getCanonicalCursor(cursor);
 	long		id = row_lookup(coll, "B:", canonical);
@@ -472,12 +511,13 @@ static long collect_builtin(struct collector *coll, CXCursor cursor) {
 
 	CXString	cxname = clang_getCursorSpelling(canonical);
 	const char	*name = clang_getCString(cxname);
-	long		prototype_id = sql_prototype_of(coll, type_of_decl(coll, canonical));
+	long		prototype_id = db_lookup_prototype_of_dtype(coll, get_dtype_from_decl(coll, canonical));
 	int		flags = FN_BUILTIN | (clang_isFunctionTypeVariadic(clang_getCursorType(canonical)) ? FN_VARIADIC : 0);
 
-	id = sql_find_builtin(coll, name, prototype_id);
+	id = db_lookup_builtin(coll, name, prototype_id);
 	if(id == NONE)
-		id = sql_insert_stub_function(coll, prototype_id, NONE, NONE, name, flags);
+		id = db_insert_stub_function(coll, prototype_id, NONE, NONE, name, flags);
+
 	row_record(coll, "B:", canonical, id);
 	clang_disposeString(cxname);
 
@@ -490,7 +530,7 @@ static long collect_builtin(struct collector *coll, CXCursor cursor) {
 // declares. In entity-space trees (shared): an external function or variable is always its stub, so the body is
 // the same for every TU; static link moves it to the definition. NONE for a builtin, or a function or variable
 // with no row (a non-native header's internal one)
-static long reference_row(struct collector *coll, CXCursor target, int shared) {
+static long reference_resolve_row(struct collector *coll, CXCursor target, int shared) {
 
 	enum CXCursorKind	kind = clang_getCursorKind(target);
 	int			external = clang_getCursorLinkage(target) == CXLinkage_External;
@@ -499,15 +539,11 @@ static long reference_row(struct collector *coll, CXCursor target, int shared) {
 	if(kind == CXCursor_ParmDecl)
 		return row_lookup(coll, "U:", target);
 
-	// a compiler builtin, which collect_stub leaves out
-	if(kind == CXCursor_FunctionDecl) {
-		CXString	cxname = clang_getCursorSpelling(target);
-		int		builtin = g_str_has_prefix(clang_getCString(cxname), "__builtin_");
+	// a compiler builtin, which stub_collect leaves out
+	CXCursor canonical = clang_getCanonicalCursor(target);
 
-		clang_disposeString(cxname);
-		if(builtin)
-			return collect_builtin(coll, target);
-	}
+	if(kind == CXCursor_FunctionDecl && cursor_is_builtin(canonical))
+		return builtin_collect(coll, target);
 
 	// a local, or one of the TU's: the row recorded for it
 	if(!external || !shared) {
@@ -517,13 +553,13 @@ static long reference_row(struct collector *coll, CXCursor target, int shared) {
 	}
 
 	// an external one the TU only declares, or used from an entity-space tree
-	return collect_stub(coll, target);
+	return stub_collect(coll, target);
 }
 
 ////////////////////
 // [Claude] 0.9.0 step 6.3 Fill in the references of the trees written in this TU: var_ref, param_ref, func_ref,
 // const_ref op_a; member and member_ptr op_b (the record) and op_c (the field's index)
-void resolve_references(struct collector *coll) {
+void references_resolve(struct collector *coll) {
 
 	for(unsigned int i = 0; i < coll->pending_refs->len; i++) {
 		struct pending_ref	*ref = &g_array_index(coll->pending_refs, struct pending_ref, i);
@@ -536,22 +572,24 @@ void resolve_references(struct collector *coll) {
 
 			if(kind != CXCursor_FieldDecl)
 				continue;
-			clang_Type_visitFields(clang_getCursorType(record), &field_visitor, &fc);
-			record_id = sql_named_of_dtype(coll, type_id(coll, clang_getCursorType(record)), 'R');
+
+			clang_Type_visitFields(clang_getCursorType(record), &visit_field, &fc);
+			record_id = db_lookup_user_defined_type_of_dtype(coll, get_dtype_from_cxtype(coll, clang_getCursorType(record)), 'R');
 			if(fc.found && record_id != NONE)
-				sql_set_reference(coll, ref->node, 1, record_id, fc.idx);
+				db_set_reference(coll, ref->node, 1, record_id, fc.idx);
 		}
 		else if(kind == CXCursor_EnumConstantDecl) {
 			CXCursor	en = clang_getCursorSemanticParent(ref->target);
-			long		enum_id = sql_named_of_dtype(coll, type_id(coll, clang_getCursorType(en)), 'E');
+			long		enum_id = db_lookup_user_defined_type_of_dtype(coll, get_dtype_from_cxtype(coll, clang_getCursorType(en)), 'E');
 			CXString	cxname = clang_getCursorSpelling(ref->target);
 
 			if(enum_id != NONE)
-				sql_set_reference(coll, ref->node, 0, sql_enum_constant(coll, enum_id, clang_getCString(cxname)), NONE);
+				db_set_reference(coll, ref->node, 0, db_lookup_enum_constant(coll, enum_id, clang_getCString(cxname)), NONE);
+
 			clang_disposeString(cxname);
 		}
 		else if(kind == CXCursor_VarDecl || kind == CXCursor_FunctionDecl || kind == CXCursor_ParmDecl) {
-			sql_set_reference(coll, ref->node, 0, reference_row(coll, ref->target, ref->shared), NONE);
+			db_set_reference(coll, ref->node, 0, reference_resolve_row(coll, ref->target, ref->shared), NONE);
 		}
 	}
 	g_array_set_size(coll->pending_refs, 0);

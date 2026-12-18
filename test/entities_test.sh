@@ -1,16 +1,16 @@
 #!/bin/bash
-# [Claude] 0.9.0 entities test: build sapling, collect one translation group into a fresh database, report on
+# [Claude] 0.9.0 entities test: build sandlion, collect one translation group into a fresh database, report on
 # scopes, functions (own and entity space), parameters, variables, declarations, symbols and stubs, and integrity
 # checks
 #
 # Run it from any directory holding entities_test.params; the files it makes go in that directory:
 #	entities_test.tgs	the TG list tools/barebear_tgs.pl makes of SPEC (remade on every run)
 #	entities_test.db	the collected database (removed and remade on every run)
-#	entities_test.log	sapling's stderr
+#	entities_test.log	sandlion's stderr
 #	entities_test.report	the report, also printed
 #
 # entities_test.params (shell assignments):
-#	SAPLING_DIR=/path/to/sapling		the Sapling repo (Redwood copy)
+#	SANDLION_DIR=/path/to/sandlion		the Sandlion repo (Redwood copy)
 #	LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config
 #	BUILD_DIR=/path/to/build		directory holding compile_commands.json
 #	ROOT=/path/to/source			project root, files under it are native (default BUILD_DIR)
@@ -24,12 +24,13 @@ LOG=./entities_test.log
 REPORT=./entities_test.report
 
 if [ ! -f "$PARAMS" ]; then
-	echo "no $PARAMS in $(pwd); it needs SAPLING_DIR, LLVM_CONFIG, BUILD_DIR, SPEC, TG, and optionally ROOT" >&2
+	echo "no $PARAMS in $(pwd); it needs SANDLION_DIR, LLVM_CONFIG, BUILD_DIR, SPEC, TG, and optionally ROOT" >&2
 	exit 1
 fi
 . "$PARAMS"
+SANDLION_DIR=${SANDLION_DIR:-$SAPLING_DIR}	# [Claude] 0.9.0 5d a params file from before the rename names it SAPLING_DIR
 
-for v in SAPLING_DIR LLVM_CONFIG BUILD_DIR SPEC TG; do
+for v in SANDLION_DIR LLVM_CONFIG BUILD_DIR SPEC TG; do
 	if [ -z "${!v}" ]; then
 		echo "$PARAMS: $v is not set" >&2
 		exit 1
@@ -38,12 +39,12 @@ done
 ROOT=${ROOT:-$BUILD_DIR}
 
 # build
-echo "== building $SAPLING_DIR with $LLVM_CONFIG"
-make -C "$SAPLING_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
+echo "== building $SANDLION_DIR with $LLVM_CONFIG"
+make -C "$SANDLION_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
 
 # the TG list, and the TG's objects in it
 echo "== converting $SPEC into $TGS"
-perl "$SAPLING_DIR/tools/barebear_tgs.pl" -i "$SPEC" -o "$TGS" || exit 1
+perl "$SANDLION_DIR/tools/barebear_tgs.pl" -i "$SPEC" -o "$TGS" || exit 1
 N_OBJECTS=$(awk -F'\t' -v tg="$TG" '$1 == "T" { in_tg = ($3 == tg) } in_tg && $1 == "O"' "$TGS" | wc -l)
 if ! grep -qP "^T\t[^\t]*\t\Q$TG\E\t" "$TGS"; then
 	echo "$TGS: no TG $TG; its T lines: grep -P '^T\\t' $TGS" >&2
@@ -54,7 +55,7 @@ fi
 rm -f "$DB"
 echo "== collecting TG $TG ($N_OBJECTS objects) from $BUILD_DIR (root $ROOT) into $DB, stderr in $LOG"
 START=$(date +%s)
-"$SAPLING_DIR/sapling" -b "$BUILD_DIR" -r "$ROOT" -d "$DB" -s "$TGS" -g "$TG" 2> "$LOG"
+"$SANDLION_DIR/sandlion" -b "$BUILD_DIR" -r "$ROOT" -d "$DB" -s "$TGS" -g "$TG" 2> "$LOG"
 STATUS=$?
 END=$(date +%s)
 
@@ -63,7 +64,7 @@ q() {
 }
 
 {
-echo "== sapling exit status $STATUS, $((END - START)) s, $(wc -l < "$LOG") lines on stderr"
+echo "== sandlion exit status $STATUS, $((END - START)) s, $(wc -l < "$LOG") lines on stderr"
 echo
 echo "== TG and TUs (expect $N_OBJECTS of its own, plus the members of the archives it links)"
 q "SELECT g.id, g.e_tg_type, g.so_name, g.v_filepath,
@@ -102,13 +103,15 @@ q "SELECT (SELECT COUNT(*) FROM functions WHERE scope_id IS NULL AND tree_id IS 
 echo
 echo "== entity functions stored more than once by name (bodies that differ between TUs; first 20)"
 q "SELECT f.name, COUNT(*) AS variants, GROUP_CONCAT(DISTINCT fl.name) AS files
-   FROM functions f JOIN trees t ON t.id = f.tree_id JOIN files fl ON fl.id = t.file_id
-   WHERE f.scope_id IS NULL GROUP BY f.name HAVING COUNT(*) > 1 ORDER BY variants DESC LIMIT 20;"
+   FROM functions f JOIN declarations d ON d.id = f.declaration_id JOIN source_locations l ON l.id = d.src_loc_id
+     JOIN files fl ON fl.id = l.file_id
+   WHERE f.scope_id IS NULL AND f.tree_id IS NOT NULL GROUP BY f.name HAVING COUNT(*) > 1 ORDER BY variants DESC LIMIT 20;"
 echo
 echo "== entity functions by header (first 20)"
 q "SELECT fl.name AS header, COUNT(*) AS functions
-   FROM functions f JOIN trees t ON t.id = f.tree_id JOIN files fl ON fl.id = t.file_id
-   WHERE f.scope_id IS NULL GROUP BY fl.id ORDER BY functions DESC LIMIT 20;"
+   FROM functions f JOIN declarations d ON d.id = f.declaration_id JOIN source_locations l ON l.id = d.src_loc_id
+     JOIN files fl ON fl.id = l.file_id
+   WHERE f.scope_id IS NULL AND f.tree_id IS NOT NULL GROUP BY fl.id ORDER BY functions DESC LIMIT 20;"
 echo
 echo "== own functions per TU (5 largest, 5 smallest)"
 q "SELECT * FROM (SELECT fl.name AS tu, COUNT(f.id) AS functions FROM translation_units u
@@ -138,8 +141,15 @@ echo "== func_ref targets: own (TU scope), entity, stub, builtin"
 q "SELECT CASE WHEN f.flags & 4 THEN 'builtin' WHEN f.tree_id IS NULL THEN 'stub' WHEN f.scope_id IS NULL THEN 'entity' ELSE 'tu' END AS target, COUNT(*) AS n
      FROM trees t JOIN functions f ON f.id = t.op_a WHERE t.e_node_kind = 0x2A GROUP BY 1;"
 echo
-echo "== literals: distinct values"
-q "SELECT (SELECT COUNT(*) FROM numeric_literals) AS numeric, (SELECT COUNT(*) FROM string_literals) AS string,
+echo "== file-scope initializers (branches of trees): variables with one, and their nodes"
+q "SELECT COUNT(*) AS variables, SUM(r.bound_right - r.id + 1) AS nodes FROM variables v JOIN scopes s ON s.id = v.scope_id
+     JOIN trees r ON r.id = v.initializer_id WHERE s.e_scope_type = 3;"
+echo
+echo "== literals: nodes holding their value (int_lit, float_lit, char_lit) and not evaluated, strings and their"
+echo "   distinct raw_literals rows"
+q "SELECT (SELECT COUNT(*) FROM trees WHERE e_node_kind IN (0x20, 0x21, 0x22) AND op_a IS NOT NULL) AS valued,
+          (SELECT COUNT(*) FROM trees WHERE e_node_kind IN (0x20, 0x21, 0x22) AND op_a IS NULL) AS not_evaluated,
+          (SELECT COUNT(*) FROM trees WHERE e_node_kind = 0x23) AS strings,
           (SELECT COUNT(*) FROM raw_literals) AS raw;"
 echo
 echo "== parameters"
@@ -215,8 +225,10 @@ q "SELECT 'function without its tree' AS check_, COUNT(*) AS n FROM functions f
      WHERE f.tree_id IS NOT NULL AND f.scope_id IS NOT NULL AND d.scope_id IS NULL AND d.definition_id IS NOT NULL
    UNION ALL SELECT 'per_tu function stored twice in one TU', COUNT(*) FROM (SELECT 1 FROM functions f JOIN declarations d ON d.id = f.declaration_id
      WHERE f.tree_id IS NOT NULL AND f.scope_id IS NOT NULL AND d.scope_id IS NULL GROUP BY f.declaration_id, f.tu_id HAVING COUNT(*) > 1)
+   UNION ALL SELECT 'file-scope initializer not a root (depth 0)', COUNT(*) FROM variables v JOIN trees t ON t.id = v.initializer_id
+     JOIN scopes s ON s.id = v.scope_id WHERE s.e_scope_type = 3 AND t.depth != 0
    UNION ALL SELECT 'initializer not directly under a decl node', COUNT(*) FROM variables v JOIN trees t ON t.id = v.initializer_id
-     WHERE IFNULL((SELECT d.e_node_kind FROM trees d WHERE d.id < t.id AND d.depth = t.depth - 1 ORDER BY d.id DESC LIMIT 1), -1) != 2
+     JOIN scopes s ON s.id = v.scope_id WHERE s.e_scope_type IN (4, 5) AND IFNULL((SELECT d.e_node_kind FROM trees d WHERE d.id < t.id AND d.depth = t.depth - 1 ORDER BY d.id DESC LIMIT 1), -1) != 2
    UNION ALL SELECT 'initializer missing from trees', COUNT(*) FROM variables v
      WHERE v.initializer_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM trees t WHERE t.id = v.initializer_id)
    UNION ALL SELECT 'call without a callee', COUNT(*) FROM trees WHERE e_node_kind = 0x72 AND op_a IS NULL
@@ -282,7 +294,7 @@ q "SELECT 'function without its tree' AS check_, COUNT(*) AS n FROM functions f
             WHERE d.name = u.name AND d.version = u.version) = 1
    UNION ALL SELECT 'symbol in a missing scope', COUNT(*) FROM symbols s WHERE NOT EXISTS (SELECT 1 FROM scopes sc WHERE sc.id = s.scope_id)";
 echo
-echo "== sapling errors in $LOG (lines with 'cannot' or ' - '; first 20)"
+echo "== sandlion errors in $LOG (lines with 'cannot' or ' - '; first 20)"
 grep -E "cannot| - " "$LOG" | head -20
 echo
 echo "== last 10 lines of $LOG"

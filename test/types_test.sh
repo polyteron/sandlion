@@ -1,17 +1,17 @@
 #!/bin/bash
-# [Claude] 0.9.0 types test: build sapling, collect a project into a fresh database, report on the type tables
+# [Claude] 0.9.0 types test: build sandlion, collect a project into a fresh database, report on the type tables
 #
 # Run it from any directory holding types_test.params; the database, log and report go in that directory:
 #	types_test.db		the collected database (removed and remade on every run)
-#	types_test.log		sapling's stderr
+#	types_test.log		sandlion's stderr
 #	types_test.report	the report, also printed
 #
 # types_test.params (shell assignments):
-#	SAPLING_DIR=/path/to/sapling		the Sapling repo
+#	SANDLION_DIR=/path/to/sandlion		the Sandlion repo
 #	LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config
 #	BUILD_DIR=/path/to/build		directory holding compile_commands.json
 #	ROOT=/path/to/source			project root, files under it are native (default BUILD_DIR)
-#	TUS="src/a.c src/b.c"			optional: collect only these TUs (sapling -t)
+#	TUS="src/a.c src/b.c"			optional: collect only these TUs (sandlion -t)
 #	SPEC=/path/to/barebear.json		optional, with TARGET: collect only one build target's TUs
 #	TARGET=build/systemd-clonesetup		the target as the spec names it (build_targets key); its objects and the
 #						members of the static libraries it links (test/target_sources.jq)
@@ -22,12 +22,13 @@ LOG=./types_test.log
 REPORT=./types_test.report
 
 if [ ! -f "$PARAMS" ]; then
-	echo "no $PARAMS in $(pwd); it needs SAPLING_DIR, LLVM_CONFIG, BUILD_DIR, and optionally ROOT and TUS" >&2
+	echo "no $PARAMS in $(pwd); it needs SANDLION_DIR, LLVM_CONFIG, BUILD_DIR, and optionally ROOT and TUS" >&2
 	exit 1
 fi
 . "$PARAMS"
+SANDLION_DIR=${SANDLION_DIR:-$SAPLING_DIR}	# [Claude] 0.9.0 5d a params file from before the rename names it SAPLING_DIR
 
-for v in SAPLING_DIR LLVM_CONFIG BUILD_DIR; do
+for v in SANDLION_DIR LLVM_CONFIG BUILD_DIR; do
 	if [ -z "${!v}" ]; then
 		echo "$PARAMS: $v is not set" >&2
 		exit 1
@@ -36,12 +37,12 @@ done
 ROOT=${ROOT:-$BUILD_DIR}
 
 # build
-echo "== building $SAPLING_DIR with $LLVM_CONFIG"
-make -C "$SAPLING_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
+echo "== building $SANDLION_DIR with $LLVM_CONFIG"
+make -C "$SANDLION_DIR" LLVM_CONFIG="$LLVM_CONFIG" || exit 1
 
 # a build target's sources, from the barebear spec
 if [ -n "$TARGET" ]; then
-	TUS=$(jq -r --arg t "$TARGET" -f "$SAPLING_DIR/test/target_sources.jq" "$SPEC" | sort -u)
+	TUS=$(jq -r --arg t "$TARGET" -f "$SANDLION_DIR/test/target_sources.jq" "$SPEC" | sort -u)
 	if [ -z "$TUS" ]; then
 		echo "$SPEC: no sources for target $TARGET" >&2
 		exit 1
@@ -58,7 +59,7 @@ done
 rm -f "$DB"
 echo "== collecting $BUILD_DIR (root $ROOT) into $DB, stderr in $LOG"
 START=$(date +%s)
-"$SAPLING_DIR/sapling" -b "$BUILD_DIR" -r "$ROOT" -d "$DB" "${TARGS[@]}" 2> "$LOG"
+"$SANDLION_DIR/sandlion" -b "$BUILD_DIR" -r "$ROOT" -d "$DB" "${TARGS[@]}" 2> "$LOG"
 STATUS=$?
 END=$(date +%s)
 
@@ -67,7 +68,7 @@ q() {
 }
 
 {
-echo "== sapling exit status $STATUS, $((END - START)) s, $(wc -l < "$LOG") lines on stderr"
+echo "== sandlion exit status $STATUS, $((END - START)) s, $(wc -l < "$LOG") lines on stderr"
 echo
 echo "== schema version"
 q "SELECT value FROM meta WHERE key = 'schema_version';"

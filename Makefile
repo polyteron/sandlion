@@ -1,39 +1,38 @@
-# sapling: libclang collector for the Sapling schema
+# sandlion: libclang collector for the Sandlion schema ([Claude] 0.9.0 5d was sapling)
 #
 # LLVM_CONFIG picks the libclang to build against, e.g. make LLVM_CONFIG=llvm-config-18
-# [Claude] macros.cpp reads clang's C++ objects, so it builds with that clang's C++ flags and links
-# libclang-cpp; the binary carries that clang's library directory as its rpath
+# [Claude] the binary carries that clang's library directory as its rpath
+# [Claude] 0.9.0 plain C against libclang: macros.cpp (clang's C++ objects, libclang-cpp) is in holding, with the
+# Makefile that built it (holding/Makefile.macros)
 
 LLVM_CONFIG	?= /usr/lib/llvm-23/bin/llvm-config
 CC		?= cc
-CXX		?= c++
 
 LLVM_LIBDIR	:= $(shell $(LLVM_CONFIG) --libdir)
 
 CFLAGS		+= -std=gnu11 -Wall -O2 -g -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3) -I$(shell $(LLVM_CONFIG) --includedir)
-CXXFLAGS	+= $(shell $(LLVM_CONFIG) --cxxflags) -Wall -O2 -Iinclude -Idb $(shell pkg-config --cflags glib-2.0 sqlite3)
 LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
-LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang -lclang-cpp $(shell $(LLVM_CONFIG) --libs)
+LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang
 
-OBJS		= sapling.o files.o locations.o preprocessor.o statements.o expressions.o cfg.o macros.o types.o tgs.o entities.o link.o db/sql.o
+OBJS		= sandlion.o cursors.o macros.o files.o statements.o expressions.o cfg.o types.o tgs.o entities.o link.o archives.o \
+		  db/db.o db/db_schema.o db/db_store.o db/db_read.o db/db_link.o	# [Claude] 0.9.0 5d the db layer, was db/sql.o
 
-# linked as C++ for macros.o
-sapling: $(OBJS)
-	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+sandlion: $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
 # The schema is built into the binary
-db/schema.h: db/sapling.sql
-	cd db && xxd -i -n sapling_sql sapling.sql > schema.h.tmp && mv schema.h.tmp schema.h
+db/schema.h: db/sandlion.sql
+	cd db && xxd -i -n sandlion_sql sandlion.sql > schema.h.tmp && mv schema.h.tmp schema.h
 
 # [Claude] 0.9.0 the build's types.db schema, the same way
 db/types_schema.h: db/types.sql
 	cd db && xxd -i -n types_sql types.sql > types_schema.h.tmp && mv types_schema.h.tmp types_schema.h
 
-db/sql.o: db/schema.h db/types_schema.h
+db/db_schema.o: db/schema.h db/types_schema.h
 
-$(OBJS): include/sapling.h
+$(OBJS): include/collector.h db/db_internal.h db/sandlion.h
 
 clean:
-	rm -f sapling $(OBJS) db/schema.h db/types_schema.h
+	rm -f sandlion $(OBJS) db/schema.h db/types_schema.h
 
 .PHONY: clean
