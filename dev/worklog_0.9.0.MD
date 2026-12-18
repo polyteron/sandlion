@@ -524,7 +524,186 @@ stay element nodes.
    is in db/; the db layer calls nothing in the collector
    (db_tu_is_current became tu_is_current in files.c, signature_finish
    moved to db_store.c). Inventory section 8.                    [DONE]
-5d intern/store layer between libclang and db_*: not started.
+5e store layer (store/) between the libclang code and the db layer: it
+   decides whether a row exists (its caches, then the database), adds it
+   when not, and returns the id; the libclang code calls no db_* and keeps
+   no id cache. The db layer runs one statement per call: a find-or-add
+   db_resolve_* is split into db_lookup_* and db_insert_*, the choice
+   made in store/. db/db_store.c renamed db/db_write.c. Order: literals
+   and files, then entities, functions (sandlion.c's stores), types.
+   5e.1 literals and files: store/literals.c literal_store (was
+        db_resolve_literal; no cache, none profiled as needed);
+        store/files.c the file ids by path and by CXFile, file hashes,
+        tu_is_current, tu_file_store (was visit_inclusion's body);
+        files.c keeps paths, origins and the inclusion walk; the caches
+        left struct collector for struct store.                [DONE]
+   5e.2 entities: store/entities.c location_store, declaration_store,
+        shared_function_declaration_store, variable_store, scope_store,
+        symbol_store, entity_set_symbol, stub_store, builtin_store,
+        reference_store, and the rows by USR (row_record, row_lookup;
+        the cache moved to struct store). entities.c reads the cursors
+        into struct declaration, variable, symbol, stub (decl_read).
+        db_resolve_location, _scope, _symbol split into lookup and
+        insert.                                                [DONE]
+   5e.3 functions: store/functions.c tu_store, tu_remove,
+        function_lookup_body, function_store (with its body hash),
+        function_set_declaration, param_store, initializer_store.
+        sandlion.c keeps the run itself through the db layer: opening,
+        statements, transactions, archive member lookup, GC, types.db.
+                                                               [DONE]
+   5e.4 types: store/types.c derived_type_store (with type_derivative_
+        store), prototype_store, user_defined_type_lookup, record_store,
+        typedef_store, enum_store (each with its signature), field_store,
+        enum_constant_store, typedef_set_chain, tu_type_store; the
+        run-wide id caches (dv_ids, dtype_ids, proto_ids) moved to struct
+        store, dropped after a rollback by store_tu_finish. types.c keeps
+        taking types apart, hashing and Tarjan; its former stores are
+        *_collect (user_defined_type_collect, _collect_record, _typedef,
+        _enum, typedef_collect_chain), visit_field, visit_enum_constant,
+        dtype_resolve_id. enum root_type and struct link moved to
+        store/store.h. checksum_add_str/int and signature_finish in
+        db/db_signature.c (no SQL; every layer uses the format).
+        db_resolve_type_derivative, _derived_type, _prototype split.
+                                                               [DONE]
+   No libclang file calls db_* now; tgs.c, link.c, archives.c and
+   sandlion.c's run management do (run-level, not per-row).
+5f main's exits: every resource freed on every path, no goto: main ->
+   build_collect (compile database) -> collector_open, collector_run,
+   typespace_update; collector_free frees what was made, whatever stage
+   the run stopped at.                                           [DONE]
+
+------------------------------------------------------------------------------
+8f. DYNAMIC (queue item 6)
+------------------------------------------------------------------------------
+6.0 symbols against the build's outputs (test/symbols_test.sh, with
+    tools/tu_symbols, a db/sandlion.h consumer: each TU's defined and
+    referenced link symbols): per object (each TU against its .o, nm),
+    the linked output (its global definitions Sandlion's; Sandlion's in
+    it or dropped by --gc-sections; its undefined among those left
+    unbound), and the pull (no unpulled member defines what the output
+    has and Sandlion lacks). Expected differences counted by category.
+    systemd 262.2 links with --gc-sections and compiles with
+    -ffunction-sections -fdata-sections; no LTO. Every symbol step is
+    checked here.                                                  [DONE]
+    First run (libsystemd.so.0.45.0): pull clean; libc-wrapper.a exact.
+    Found:
+    - library functions (strlen, malloc, free, memcpy) taken for compiler
+      builtins: clang declares a library builtin implicitly ahead of the
+      header's declaration, so the canonical declaration is the implicit
+      one. cursor_is_builtin now gets the declaration a use refers to
+      (stub_collect, reference_resolve_row).                         [DONE]
+    - external definitions in included files (arphrd-to-name.inc,
+      filesystems' gperf output) had no symbol (4.3's header rule): a
+      file-scope definition is the TU's own (cursor_is_own) in its own
+      file, or with external linkage anywhere it includes, an inline
+      function aside (C99 6.7.4: an inline definition emits no symbol).
+                                                                     [DONE]
+    - calls through __attribute__((cleanup)) (systemd's _cleanup_*:
+      strv_free, safe_close, free) are in no tree: GCC lowers them to
+      calls at scope exit.                                          [OPEN]
+    Second run: both fixes confirmed (only the dlopen anchors left among
+    object-only definitions; the builtin rows are compiler builtins).
+    - a stub's link name came from the canonical declaration: for a
+      library function, clang's implicit one, without the header's asm
+      label (fopen, sscanf instead of fopen64, __isoc99_sscanf). Now
+      from the declaration referred to.                              [DONE]
+    - library calls the compiler rewrites (strstr with a one-character
+      needle, fputs and fprintf of constants -> fwrite, strcpy, abs):
+      expected.
+    - __progname, __progname_full: from inputs outside the build (crt,
+      libc_nonshared.a); the test counts those by itself (no object of
+      the TG references them).
+    - bus_standard_errors: a header static marked used (systemd's
+      BUS_ERROR_MAP_ELF_USE) is emitted though nothing references it.
+      Header static definitions marked used or retain are now kept as if
+      referenced (cursor_is_marked_used: libclang exposes neither
+      attribute, so the declaration is printed without its body and its
+      attribute lists read).                                         [DONE]
+    - calls through __attribute__((cleanup)): a new node kind,
+      implicit_call_expr (0x75; Redwood leaves 0x75 free), for calls
+      nobody wrote: laid out as a call (callee reference, arguments), op_a
+      a value of IC_* flags, when and why it is made: IC_CLEANUP (on every
+      exit from the declaring block); the others reserved for calls the
+      compiler adds in place (struct copy, zero init, stack protector,
+      TLS, libgcc, atomics), not filled. For _cleanup_free_ char *buf:
+      under buf's declaration, implicit_call_expr(IC_CLEANUP) ->
+      func_ref freep, addrof(var_ref buf). The cleanup function is read
+      from the printed declaration (cursor_get_attribute_argument) and
+      found by name among the TU's file-scope function declarations;
+      visit_reference follows it as a written call's function, so its
+      body (freep -> mfree -> free) is kept. functions.flags bits 3
+      constructor, 4 destructor (the C runtime calls them, no call site).
+      SCHEMA_VERSION 0.9.1.                                          [DONE]
+      cfg.c places it: from its declaration on a cleanup is active; every
+      path leaving its block runs the active ones it leaves, the last
+      declared first, each in a cleanup block (e_block_kind 9 cleanup,
+      holding the implicit_call_expr node): falling off the block's end
+      (and a for's end, for its init declaration), return (all), break
+      and continue (those declared inside the loop or switch), goto
+      (those the label is outside of). The declaration's block does not
+      run it. Checked on hand-built trees (returns, a loop's break and
+      continue, a goto out of an inner block). SCHEMA_VERSION 0.9.2. The
+      runs above were made without it (cfg.c, collector.h and sandlion.sql
+      had not been extracted).                           [DONE, untested]
+      Not covered: cleanups inside statement expressions (the CFG does
+      not descend into expressions); a goto's cleanup blocks take depth
+      0. The CPG's calls will take implicit_call_expr as well as call.
+    - db_lookup_tu_link_symbols listed as undefined names the TU itself
+      defines: a shared header function's body (cg_path_get_unit, the same
+      body for every TU) refers to the stub of cg_path_get_unit_full, and
+      cgroup-util.c defines it. Its object has no undefined entry for it.
+      Now left out of undefined (also what archive pulling reads). Fifth
+      run: the Sandlion-only undefined are now only library calls the
+      compiler rewrote or expanded (strstr, fputs, memcpy, abs, labs,
+      strcpy, strchr, stpcpy, memset).                               [DONE]
+    - __sd_dlopen_anchor_*: defined in inline asm (see 2. TG TABLES).
+    Test categories: version nodes (absolute symbols), crt and
+    libc_nonshared.a undefined symbols; diagnostics: builtin rows, where
+    an object-only definition is declared, and for each Sandlion-only
+    undefined name one TU has, the code referring to its stub (an own
+    function, an initializer, or a header function with its callers,
+    "(cleanup)" for a cleanup call).
+    Design and steps summary: the Claude doc "Sapling working document".
+    Third and fourth runs (systemd 262.2): only the dlopen anchors among
+    object-only definitions; object-only undefined are only what the
+    compiler adds (__stack_chk_fail, _GLOBAL_OFFSET_TABLE_, __tls_get_addr,
+    fwrite, memset, fputc); gc_test equal, 0 missing references. New
+    baseline: functions 6853, symbols 5197, declarations 38166,
+    source_locations 62129, trees 865826. The cfg cleanup placement is
+    checked only on hand-built trees.
+    gc_test.sh on the self-reference fix: equal, 0 missing references,
+    the same 119 members pulled and 27 dropped; counts as the baseline
+    above. 6.0 closed.
+    Review of the tree (a fresh session), before 6a:
+    - a header static function marked used or retain is queued as a
+      referenced one (header_definition_keep) and stored once in entity
+      space (tu_id NULL); nothing references it, so db_collect_garbage,
+      which marks from rows with a tu_id and file-scope initializers,
+      deletes it on any run that removed a TU. A fresh run has it, a run
+      with removals does not. gc_test misses it: systemd's one case
+      (bus_standard_errors) is a variable, stored per TU. GCC emits a copy
+      per TU (static). Options: (a) store it per TU (tu_id set), as GCC
+      and as header static variables, a GC root; (b) entity space with a
+      functions.flags bit the GC takes as a root, never collected even
+      when no TU including it is left.                 (a) [PROPOSED]
+    - header static functions marked constructor or destructor are also
+      emitted with no caller, but cursor_is_marked_used checks only used
+      and retain (emit_attributes): they are not kept at all. Covered by
+      the same choice.                                               [OPEN]
+    - expr_add_cleanup_call leaves the addrof node's op[0] empty; a
+      written &x has its operand node there (expr_set_op).           [OPEN]
+    - db_step_done's error message names db_insert_function() for every
+      caller.                                                        [OPEN]
+    - referenced_functions_collect's comment: the 5c rename turned
+      "changes" into db_exec_count_changes.                          [OPEN]
+    - struct tg_input.whole_archive is set in tgs.c and never read (the
+      pull reads link->whole_archive).                               [OPEN]
+    - collector.h declares references_resolve under archives.c; it is in
+      entities.c.                                                    [OPEN]
+    - 6.2 above names db/sapling.sql; the file is db/sandlion.sql.   [OPEN]
+    - db/db_store.c (the old db_write.c, not built) was still in the
+      owner's tree: to be removed.                                   [OPEN]
+6a exports: next (version scripts in the TG list, binutils 2.44 rules).
 
 ------------------------------------------------------------------------------
 9. OPEN
