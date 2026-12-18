@@ -164,10 +164,9 @@ static void initializer_collect(struct collector *coll, CXCursor var, long var_i
 	long base = coll->next_node_id;
 
 	expr_add(coll, &fd, last, 0);
-	if(fd.nodes->len > 0 && db_insert_nodes(coll, &fd) == 0) {
-		db_set_initializer(coll, var_id, base);
+	if(fd.nodes->len > 0 && initializer_store(coll, var_id, &fd) == 0)		// [Claude] 0.9.0 5e.3
 		references_queue(coll, &fd, base, 0);
-	}
+
 	function_data_free(&fd);
 }
 
@@ -250,6 +249,7 @@ static int cursor_is_in_main_file(struct collector *coll, CXCursor cursor) {
 
 static int cursor_is_native(struct collector *, CXCursor);
 static enum CXChildVisitResult visit_reference(CXCursor, CXCursor, CXClientData);
+static void function_reference_follow(struct collector *, CXCursor);		// [Claude] 0.9.0 6
 static CXCursor variable_get_definition(CXCursor);
 
 ////////////////////
@@ -266,6 +266,36 @@ static CXCursor variable_get_definition(CXCursor var) {
 		return clang_getNullCursor();
 
 	return clang_getCanonicalCursor(var);
+}
+
+////////////////////
+// [Claude] 0.9.0 6 Whether a file-scope definition is the TU's own: in its own source file, or with external linkage in
+// a file it includes (a generated .inc, gperf output): the object defines it, whichever file it is written in. An
+// inline function's definition outside the TU's file is not: an inline definition emits no symbol (C99 6.7.4), and
+// a header's inline functions are collected as header functions. A variable is the TU's own at its definition only
+// (variable_get_definition)
+static int cursor_is_own(struct collector *coll, CXCursor cursor) {
+
+	if(cursor_is_in_main_file(coll, cursor))
+		return 1;
+
+	if(clang_getCursorLinkage(cursor) != CXLinkage_External)
+		return 0;
+
+	enum CXCursorKind kind = clang_getCursorKind(cursor);
+
+	if(kind == CXCursor_FunctionDecl) {
+		int inlined = clang_Cursor_isFunctionInlined(cursor);
+
+		return clang_isCursorDefinition(cursor) && !inlined;
+	}
+	if(kind == CXCursor_VarDecl) {
+		CXCursor definition = variable_get_definition(cursor);
+
+		return clang_equalCursors(cursor, definition);
+	}
+
+	return 0;
 }
 
 ////////////////////
@@ -305,12 +335,78 @@ static void header_variable_keep(struct collector *coll, CXCursor var) {
 }
 
 ////////////////////
+// [Claude] 0.9.0 6 Queue a header function's definition (its USR usr) to be kept, once per TU; was visit_reference's
+static void header_function_queue(struct collector *coll, CXCursor definition, const char *usr) {
+
+	if(usr == NULL || *usr == '\0' || g_hash_table_contains(coll->queued, usr))
+		return;
+
+	g_hash_table_add(coll->queued, g_strdup(usr));
+	g_array_append_val(coll->pending, definition);
+}
+
+////////////////////
+// [Claude] 0.9.0 6 Whether a file-scope static definition is marked used (or retain): the compiler emits it, and
+// what it references, though nothing references it (systemd's BUS_ERROR_MAP_ELF_USE: a header's static pointer to
+// an error map); cursor_has_attribute reads attributes libclang does not expose
+static int cursor_is_marked_used(CXCursor cursor) {
+
+	enum CXCursorKind	kind = clang_getCursorKind(cursor);
+	CXCursor		parent = clang_getCursorSemanticParent(cursor);
+	enum CXCursorKind	parent_kind = clang_getCursorKind(parent);
+	int			is_function = kind == CXCursor_FunctionDecl;
+
+	if(!is_function && kind != CXCursor_VarDecl)
+		return 0;
+
+	if(parent_kind != CXCursor_TranslationUnit || clang_getCursorLinkage(cursor) != CXLinkage_Internal)
+		return 0;
+
+	if(!clang_isCursorDefinition(cursor))
+		return 0;
+
+	return cursor_has_attribute(cursor, emit_attributes);
+}
+
+////////////////////
+// [Claude] 0.9.0 6 The cleanup function of a variable declared with __attribute__((cleanup(...))) (systemd's
+// _cleanup_free_: freep), its definition when the TU has one; a null cursor for none. libclang gives the attribute
+// without its argument, so the name is read from the printed declaration (cursor_get_attribute_argument) and found
+// among the TU's file-scope function declarations (coll->tu_functions, visit_tu_cursor)
+CXCursor variable_get_cleanup_function(struct collector *coll, CXCursor var) {
+
+	char		*name = cursor_get_attribute_argument(var, cleanup_attributes);
+	CXCursor	*decl = name ? g_hash_table_lookup(coll->tu_functions, name) : NULL;
+	CXCursor	definition = clang_getNullCursor();
+
+	g_free(name);
+	if(decl == NULL)
+		return definition;
+
+	definition = clang_getCursorDefinition(*decl);
+	if(clang_Cursor_isNull(definition))
+		return *decl;
+
+	return definition;
+}
+
+////////////////////
 // [Claude] 0.9.0 A function referenced in a kept body or initializer: when its definition is in a header (and
 // native, or -a) and not yet queued in this TU, it is queued to be kept
 static enum CXChildVisitResult visit_reference(CXCursor cursor, CXCursor parent, CXClientData data) {
 
 	struct collector *coll = data;
 
+	// [Claude] 0.9.0 6 a local variable with a cleanup function: the compiler calls that function on every exit from
+	// the variable's block (implicit_call_expr), so it is referenced as a written call's function is
+	if(clang_getCursorKind(cursor) == CXCursor_VarDecl) {
+		CXCursor cleanup = variable_get_cleanup_function(coll, cursor);
+
+		if(!clang_Cursor_isNull(cleanup))
+			function_reference_follow(coll, cleanup);
+
+		return CXChildVisit_Recurse;
+	}
 	if(clang_getCursorKind(cursor) != CXCursor_DeclRefExpr)
 		return CXChildVisit_Recurse;
 
@@ -331,8 +427,16 @@ static enum CXChildVisitResult visit_reference(CXCursor cursor, CXCursor parent,
 		// references it (references_resolve); this visit also sees references no expression keeps (typeof)
 		return CXChildVisit_Continue;
 	}
-	if(clang_getCursorKind(referenced) != CXCursor_FunctionDecl)
-		return CXChildVisit_Continue;
+	if(clang_getCursorKind(referenced) == CXCursor_FunctionDecl)
+		function_reference_follow(coll, referenced);		// [Claude] 0.9.0 6
+
+	return CXChildVisit_Continue;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 A function a kept body references (referenced, its declaration; written or a cleanup): a header
+// function's definition is queued to be kept, as visit_reference did inline
+static void function_reference_follow(struct collector *coll, CXCursor referenced) {
 
 	CXCursor definition = clang_getCursorDefinition(referenced);
 
@@ -340,26 +444,24 @@ static enum CXChildVisitResult visit_reference(CXCursor cursor, CXCursor parent,
 	// expression references it (references_resolve), not here, where references no expression keeps (inside
 	// typeof, as systemd's DLSYM_ARG has them) are seen too
 	if(clang_Cursor_isNull(definition))
-		return CXChildVisit_Continue;
+		return;
 
 	// [Claude] 0.9.0 step 6.1 a static function of the TU's own file is the TU's row: a header function
-	// referencing it is stored per TU
-	if(cursor_is_in_main_file(coll, definition)) {
+	// referencing it is stored per TU ([Claude] 0.9.0 6 an own definition in an included file is the TU's row too)
+	if(cursor_is_own(coll, definition)) {
 		if(coll->visiting && clang_getCursorLinkage(definition) == CXLinkage_Internal)
 			coll->visiting->per_tu = 1;
 
-		return CXChildVisit_Continue;
+		return;
 	}
 	if(!cursor_is_native(coll, definition))
-		return CXChildVisit_Continue;
+		return;
 
 	CXString	cxusr = clang_getCursorUSR(definition);
 	const char	*usr = clang_getCString(cxusr);
 
-	if(usr && *usr && !g_hash_table_contains(coll->queued, usr)) {
-		g_hash_table_add(coll->queued, g_strdup(usr));
-		g_array_append_val(coll->pending, definition);
-	}
+	header_function_queue(coll, definition, usr);		// [Claude] 0.9.0 6
+
 	// [Claude] 0.9.0 step 6.1 the header functions a header function references, once each
 	if(usr && *usr && coll->visiting) {
 		GPtrArray *callees = coll->visiting->callees;
@@ -370,7 +472,7 @@ static enum CXChildVisitResult visit_reference(CXCursor cursor, CXCursor parent,
 	}
 	clang_disposeString(cxusr);
 
-	return CXChildVisit_Continue;
+	return;
 }
 
 ////////////////////
@@ -396,12 +498,19 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 	long	function_id = NONE;
 	int	flags = 0;
 
-	long prototype_id = db_lookup_prototype_of_dtype(coll, get_dtype_from_decl(coll, cursor));
+	long prototype_id = prototype_lookup_of_dtype(coll, get_dtype_from_decl(coll, cursor));
 	if(clang_Cursor_isFunctionInlined(cursor))
 		flags |= FN_INLINE;
 
 	if(clang_isFunctionTypeVariadic(clang_getCursorType(cursor)))
 		flags |= FN_VARIADIC;
+
+	// [Claude] 0.9.0 6 called by the C runtime, at load or at exit: no call site in any tree
+	if(cursor_has_attribute(cursor, constructor_attributes))
+		flags |= FN_CONSTRUCTOR;
+
+	if(cursor_has_attribute(cursor, destructor_attributes))
+		flags |= FN_DESTRUCTOR;
 
 	function_process_body(coll, &fd);
 
@@ -410,9 +519,7 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 	int in_tu = own || hf->per_tu;		// [Claude] 0.9.0 step 6.1 a row in the TU's scope
 	if(!in_tu) {
 		body = body_get_hash(coll, &fd, hf);
-		gsize len;
-		const void *hash = g_bytes_get_data(body, &len);
-		long found = db_lookup_body(coll, hash, len);
+		long found = function_lookup_body(coll, body);		// [Claude] 0.9.0 5e.3
 		if(found != NONE) {
 			row_record(coll, "U:", cursor, found);		// [Claude] 0.9.0 step 6.3
 			g_bytes_unref(body);
@@ -423,10 +530,7 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 
 	cfg_build_function(&fd);
 	long base = coll->next_node_id;			// [Claude] 0.9.0 stage 2: the function's tree_id
-	if(in_tu)
-		function_id = db_insert_function(coll, &fd, coll->tu_scope_id, coll->tu_id, flags, prototype_id);
-	else
-		function_id = db_insert_function(coll, &fd, NONE, NONE, flags, prototype_id);
+	function_id = function_store(coll, &fd, in_tu, flags, prototype_id, body);	// [Claude] 0.9.0 5e.3 with its body hash
 
 	// [Claude] 0.9.0 step 6.3 the function's row, and its tree's references to fill in once every row of the TU
 	// exists (it may call one defined later, or itself)
@@ -434,18 +538,12 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 	if(function_id != NONE)
 		references_queue(coll, &fd, base, !in_tu);
 
-	if(function_id != NONE && body) {
-		gsize len;
-		const void *hash = g_bytes_get_data(body, &len);
-		db_insert_body(coll, hash, len, function_id);
-	}
-
 	// [Claude] 0.9.0 stage 2 its scope (parameters and the body's outermost locals, C11) and declaration
 	long function_scope = NONE;
 	if(function_id != NONE) {
 		long decl;
 
-		function_scope = db_resolve_scope(coll, in_tu ? coll->tu_scope_id : NONE, ST_function, function_id);
+		function_scope = scope_store(coll, in_tu ? coll->tu_scope_id : NONE, ST_function, function_id);
 		// [Claude] 0.9.0 step 6.1 a header function stored per TU: its declaration is shared, as a header
 		// static variable's
 		if(own)
@@ -456,7 +554,7 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 			decl = decl_add(coll, DK_function, cursor, NONE, function_id);
 
 		if(decl != NONE)
-			db_set_function_declaration(coll, function_id, decl);
+			function_set_declaration(coll, function_id, decl);		// [Claude] 0.9.0 5e.3
 	}
 
 	// parameters, from 0
@@ -465,7 +563,7 @@ static int function_collect(struct collector *coll, CXCursor cursor, int own, st
 		CXCursor	param = clang_Cursor_getArgument(cursor, i);
 		char		*name = cxstring_take(clang_getCursorSpelling(param));
 
-		db_insert_param(coll, function_id, i, get_dtype_from_decl(coll, param), *name ? name : NULL);
+		param_store(coll, function_id, i, get_dtype_from_decl(coll, param), *name ? name : NULL);	// [Claude] 0.9.0 5e.3
 		row_record(coll, "U:", param, function_id * 128 + i);			// [Claude] 0.9.0 step 6.3
 		decl_add(coll, DK_param, param, function_scope, function_id * 128 + i);	// [Claude] 0.9.0 stage 2
 		g_free(name);
@@ -513,12 +611,45 @@ static int cursor_is_native(struct collector *coll, CXCursor cursor) {
 // Function definitions at the top level of the TU, from native files unless -a
 // [Claude] 0.9.0 the TU's own source file's are collected here; a header's are only kept when referenced
 // (referenced_functions_collect). Variables of the own file are followed for the functions their initializers reference
+////////////////////
+// [Claude] 0.9.0 6 Keep a header's static definition nothing references (cursor_is_marked_used): a variable as
+// header_variable_keep keeps a referenced one, a function queued as a referenced one is
+static void header_definition_keep(struct collector *coll, CXCursor cursor) {
+
+	if(clang_getCursorKind(cursor) == CXCursor_VarDecl) {
+		header_variable_keep(coll, cursor);
+		return;
+	}
+
+	char *usr = cxstring_take(clang_getCursorUSR(cursor));
+
+	header_function_queue(coll, cursor, usr);
+	g_free(usr);
+}
+
 static enum CXChildVisitResult visit_tu_cursor(CXCursor cursor, CXCursor parent, CXClientData data) {
 
 	struct collector	*coll = data;
 	enum CXCursorKind	kind = clang_getCursorKind(cursor);
 
-	if(!cursor_is_in_main_file(coll, cursor) || !cursor_is_native(coll, cursor))
+	// [Claude] 0.9.0 6 every file-scope function declaration by name, for the cleanup functions variables name
+	// (variable_get_cleanup_function); C declares a function before its use, so each is here before it is needed
+	if(kind == CXCursor_FunctionDecl) {
+		char		*name = cxstring_take(clang_getCursorSpelling(cursor));
+		CXCursor	*copy = g_memdup2(&cursor, sizeof(cursor));
+
+		g_hash_table_replace(coll->tu_functions, name, copy);
+	}
+
+	// [Claude] 0.9.0 6 the TU's own: its file's, and external definitions in files it includes
+	int own = cursor_is_own(coll, cursor);
+	int native = cursor_is_native(coll, cursor);
+
+	// [Claude] 0.9.0 6 a header's static definition marked used is kept as if referenced
+	if(!own && native && cursor_is_marked_used(cursor))
+		header_definition_keep(coll, cursor);
+
+	if(!own || !native)
 		return CXChildVisit_Continue;
 
 	if(kind == CXCursor_VarDecl) {
@@ -693,20 +824,21 @@ static int tu_collect(struct collector *coll, const char *dir, const char *sourc
 	db_begin(coll->db);		// [Claude] 0.9.0 5d
 
 	if(old_tu != NONE) {
-		db_delete_tu(coll->db, old_tu);
+		tu_remove(coll, old_tu);			// [Claude] 0.9.0 5e.3
 		coll->n_removed++;				// [Claude] 0.9.0 step 4b
 	}
 
-	coll->tu_id = db_insert_tu(coll, file_id, args_hash);
+	coll->tu_id = tu_store(coll, file_id, args_hash);		// [Claude] 0.9.0 5e.3
 	if(coll->tu_id == NONE) {
 		status = -1;
 	}
 	else {
 		g_hash_table_remove_all(coll->queued);			// [Claude] 0.9.0
-		g_hash_table_remove_all(coll->rows);			// [Claude] 0.9.0 step 6.3
+		g_hash_table_remove_all(coll->tu_functions);		// [Claude] 0.9.0 6
+		store_tu_start(coll);				// [Claude] 0.9.0 5e.2 the TU's rows (store/store.c)
 		g_array_set_size(coll->pending_refs, 0);
 		coll->main_file_id = file_id;
-		coll->tu_scope_id = db_resolve_scope(coll, coll->module_scope_id, ST_tu, coll->tu_id);
+		coll->tu_scope_id = scope_store(coll, coll->module_scope_id, ST_tu, coll->tu_id);
 		inclusions_collect(coll);
 		clang_visitChildren(clang_getTranslationUnitCursor(coll->tu), &visit_tu_cursor, coll);
 		referenced_functions_collect(coll);				// [Claude] 0.9.0
@@ -720,9 +852,9 @@ static int tu_collect(struct collector *coll, const char *dir, const char *sourc
 	else
 		db_commit(coll->db);
 
-	types_tu_finish(coll, status);		// [Claude] 0.9.0
+	types_tu_finish(coll);		// [Claude] 0.9.0
 
-	g_hash_table_remove_all(coll->tu_file_ids);		// [Claude] 0.9.0 perf: its CXFiles go with the TU
+	store_tu_finish(coll, status);		// [Claude] 0.9.0 5e what the store keeps for the TU (its CXFiles go with it)
 	clang_disposeTranslationUnit(coll->tu);
 	coll->tu = NULL;
 	g_bytes_unref(args_hash);
@@ -838,7 +970,7 @@ static int archive_members_drop_unpulled(struct collector *coll, GHashTable *pul
 			if(g_hash_table_contains(pulled, member->source))
 				continue;
 
-			failed = db_delete_tu(coll->db, member->tu_id) != SQLITE_OK;
+			failed = tu_remove(coll, member->tu_id) != SQLITE_OK;		// [Claude] 0.9.0 5e.3
 			n_dropped++;
 			coll->n_removed++;				// [Claude] 0.9.0 step 4b
 		}
@@ -849,7 +981,6 @@ static int archive_members_drop_unpulled(struct collector *coll, GHashTable *pul
 		db_rollback(coll->db);
 	else
 		db_commit(coll->db);
-
 
 	if(n_dropped && !failed)
 		fprintf(stderr, "%d archive members no longer pulled, removed\n", n_dropped);
@@ -873,6 +1004,192 @@ static int tg_has_searched_archives(struct tg_spec *tg) {
 	return 0;
 }
 
+////////////////////
+// [Claude] 0.9.0 What the command line asks of a run (main's options)
+struct run_options {
+	const char	*build_dir;
+	const char	*db_file;	// the TG's database (-d, or <db dir>/<TG>.db with -D)
+	const char	*tg_list;	// -s
+	const char	*tg_path;	// -g
+	const char	*types_db;	// -T
+	const char	*db_dir;	// -D
+	GHashTable	*wanted;	// -t source files, resolved
+};
+
+////////////////////
+// [Claude] 0.9.0 Create the directory a file goes in, and the ones above it; 0 on success
+static int path_create_parent(const char *path) {
+
+	char	*parent = g_path_get_dirname(path);
+	int	failed = g_mkdir_with_parents(parent, 0755) != 0;
+
+	if(failed)
+		fprintf(stderr, "cannot create '%s': %m\n", parent);
+
+	g_free(parent);
+
+	return failed;
+}
+
+////////////////////
+// [Claude] 0.9.0 Free what a collector holds, whatever stage the run stopped at: the TG database finalized and closed
+// when it is still open, the index disposed when it was made
+static void collector_free(struct collector *coll) {
+
+	if(coll->db) {
+		db_finalize(&coll->sql);
+		db_close(coll->db);
+		coll->db = NULL;
+	}
+	if(coll->index)
+		clang_disposeIndex(coll->index);
+
+	store_free(coll->store);		// [Claude] 0.9.0 5e
+	g_array_free(coll->pending, TRUE);		// [Claude] 0.9.0
+	g_hash_table_destroy(coll->queued);
+	g_hash_table_destroy(coll->tu_functions);		// [Claude] 0.9.0 6
+	g_hash_table_destroy(coll->header_fns);		// [Claude] 0.9.0 step 6.1
+	g_array_free(coll->pending_refs, TRUE);
+	types_free(coll);			// [Claude] 0.9.0
+	tg_free(coll->tg);			// [Claude] 0.9.0
+	g_free(coll->root);
+}
+
+////////////////////
+// [Claude] 0.9.0 Open the TG's database and prepare its statements, store the TG's rows (before its TUs, which
+// point at them), and make the module scope and the index. 0 on success; what was opened is collector_free's
+static int collector_open(struct collector *coll, struct run_options *opts) {
+
+	if(db_open(&coll->db, opts->db_file) != SQLITE_OK)
+		return 1;
+
+	if(db_prepare(coll->db, &coll->sql) != SQLITE_OK)
+		return 1;
+
+	if(opts->tg_list) {
+		coll->tg = tg_read(opts->tg_list, opts->tg_path);
+		if(coll->tg == NULL)
+			return 1;
+
+		coll->tg_id = tg_store(coll);
+		if(coll->tg_id == NONE)
+			return 1;
+
+		// [Claude] 0.9.0 step 8.2
+		if(opts->db_dir == NULL && tg_has_searched_archives(coll->tg)) {
+			fprintf(stderr, "%s searches archives of the build: their databases are needed (-D)\n", opts->tg_path);
+			return 1;
+		}
+	}
+	coll->module_scope_id = scope_store(coll, NONE, ST_module, coll->tg_id);	// [Claude] 0.9.0
+
+	coll->next_node_id = db_get_next_node_id(coll->db);
+	coll->index = clang_createIndex(0, 0);
+
+	return 0;
+}
+
+////////////////////
+// [Claude] 0.9.0 Collect the compile database's commands: the TG's own objects and whole archives first; then, from
+// their symbols and the searched archives' databases, the members ld pulls (step 8.2). Then the garbage
+// collection (step 4b: the shared rows removed TUs left, before the link undoes their references) and the static
+// link (step 7: every run ends linked). The number of failures
+static int collector_run(struct collector *coll, struct run_options *opts, CXCompilationDatabase cdb) {
+
+	CXCompileCommands	commands = clang_CompilationDatabase_getAllCompileCommands(cdb);
+	GHashTable		*done = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	struct collect_counts	counts = { 0, 0, 0 };
+
+	commands_collect(coll, commands, opts->wanted, done, CP_own, NULL, &counts);
+	if(coll->tg && opts->db_dir && tg_has_searched_archives(coll->tg)) {
+		GHashTable *pulled = archives_pull_members(coll->tg, coll->db, opts->db_dir);
+
+		if(pulled == NULL) {
+			counts.failed++;
+		}
+		else {
+			fprintf(stderr, "%u archive members pulled\n", g_hash_table_size(pulled));
+			if(archive_members_drop_unpulled(coll, pulled))
+				counts.failed++;
+
+			commands_collect(coll, commands, opts->wanted, done, CP_pulled, pulled, &counts);
+			g_hash_table_destroy(pulled);
+		}
+	}
+
+	int n_failed = counts.failed;
+	fprintf(stderr, "%d collected, %d up to date, %d failed\n", counts.collected, counts.current, counts.failed);
+
+	if(coll->n_removed && db_collect_garbage(coll->db) != SQLITE_OK)
+		n_failed++;
+
+	if(link_static(coll))
+		n_failed++;
+
+	clang_CompileCommands_dispose(commands);
+	g_hash_table_destroy(done);
+
+	return n_failed;
+}
+
+////////////////////
+// [Claude] 0.9.0 Index the TG (its database file db_file, closed by now) in the build's types.db; a run with failed
+// TUs (n_failed) leaves types.db as it was: its type space is short of those TUs. The number of failures
+static int typespace_update(struct collector *coll, struct run_options *opts, int n_failed) {
+
+	sqlite3	*tdb;
+	int	failed = 0;
+
+	if(n_failed) {
+		fprintf(stderr, "%s not updated: %d TUs failed\n", opts->types_db, n_failed);
+		return 0;
+	}
+	if(db_open_types(&tdb, opts->types_db) != SQLITE_OK)
+		return 1;
+
+	if(db_store_typespace(tdb, opts->db_file, coll->tg))
+		failed = 1;
+
+	db_close(tdb);		// [Claude] 0.9.0 5d
+
+	return failed;
+}
+
+////////////////////
+// [Claude] 0.9.0 The whole run on a collector: the compile database, the TG database (collector_open), the
+// collection (collector_run), then, with the TG database closed, types.db. The exit status: 0 when nothing failed
+static int build_collect(struct collector *coll, struct run_options *opts) {
+
+	CXCompilationDatabase_Error	db_error;
+	CXCompilationDatabase		cdb = clang_CompilationDatabase_fromDirectory(opts->build_dir, &db_error);
+	int				n_failed;
+
+	if(db_error != CXCompilationDatabase_NoError) {
+		fprintf(stderr, "Cannot load compile_commands.json from '%s'\n", opts->build_dir);
+		if(cdb)
+			clang_CompilationDatabase_dispose(cdb);
+
+		return 1;
+	}
+	if(collector_open(coll, opts)) {
+		clang_CompilationDatabase_dispose(cdb);
+		return 1;
+	}
+
+	n_failed = collector_run(coll, opts, cdb);
+	clang_CompilationDatabase_dispose(cdb);
+
+	// the TG database is closed before types.db is written
+	db_finalize(&coll->sql);
+	db_close(coll->db);		// [Claude] 0.9.0 5d
+	coll->db = NULL;
+
+	if(opts->types_db)
+		n_failed += typespace_update(coll, opts, n_failed);
+
+	return n_failed ? 1 : 0;
+}
+
 ////////////////////////////////////////
 int main(int argc,char **argv) {
 
@@ -885,6 +1202,7 @@ int main(int argc,char **argv) {
 	char		*tg_db_file = NULL;			// [Claude] 0.9.0 step 8.2 <db dir>/<TG>.db
 	int		all_functions = 0, force = 0;
 	int		opt;
+	int		status = 1;		// [Claude] 0.9.0 the exit status
 
 	// Source files named with -t, resolved
 	GHashTable *wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -945,141 +1263,42 @@ int main(int argc,char **argv) {
 		print_usage(argv[0], stderr, 1);
 
 	// [Claude] 0.9.0 step 8.2 the TG's database in the build's database directory, named by the TG's output
-	if(db_dir) {
+	if(db_dir)
 		tg_db_file = g_strdup_printf("%s/%s.db", db_dir, tg_path);
-		char *parent = g_path_get_dirname(tg_db_file);
 
-		if(g_mkdir_with_parents(parent, 0755)) {
-			fprintf(stderr, "cannot create '%s': %m\n", parent);
-			return 1;
-		}
-		g_free(parent);
-		db_file = tg_db_file;
+	// [Claude] 0.9.0 one way out: the collector is freed and the options' tables after it, whatever failed
+	if(tg_db_file == NULL || path_create_parent(tg_db_file) == 0) {
+		struct run_options opts = {
+			.build_dir	= build_dir,
+			.db_file	= tg_db_file ? tg_db_file : db_file,
+			.tg_list	= tg_list,
+			.tg_path	= tg_path,
+			.types_db	= types_db,
+			.db_dir		= db_dir,
+			.wanted		= wanted
+		};
+		struct collector coll = {
+			.root		 = path_resolve(".", root ? root : build_dir),
+			.all_functions	 = all_functions,
+			.force		 = force,
+			.store		 = store_new(),			// [Claude] 0.9.0 5e the store layer's caches
+			.pending	 = g_array_new(FALSE, FALSE, sizeof(CXCursor)),			// [Claude] 0.9.0
+			.queued		 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+			.tu_functions	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),	// [Claude] 0.9.0 6
+			.header_fns	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, header_function_free),	// [Claude] 0.9.0 6.1
+			.pending_refs	 = g_array_new(FALSE, FALSE, sizeof(struct pending_ref)),
+			.tu_id		= NONE,
+			.tg_id		= NONE,		// [Claude] 0.9.0
+			.tu_archive_id	= NONE		// [Claude] 0.9.0 step 8
+		};
+
+		types_init(&coll);			// [Claude] 0.9.0
+		status = build_collect(&coll, &opts);
+		collector_free(&coll);
 	}
 
-	struct collector coll = {
-		.root		 = path_resolve(".", root ? root : build_dir),
-		.all_functions	 = all_functions,
-		.force		 = force,
-		.file_ids	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
-		.file_hashes	 = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) g_bytes_unref),
-		.tu_file_ids	 = g_hash_table_new(g_direct_hash, g_direct_equal),				// [Claude] 0.9.0 perf
-		.pending	 = g_array_new(FALSE, FALSE, sizeof(CXCursor)),			// [Claude] 0.9.0
-		.queued		 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
-		.header_fns	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, header_function_free),	// [Claude] 0.9.0 6.1
-		.rows		 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),		// [Claude] 0.9.0 6.3
-		.pending_refs	 = g_array_new(FALSE, FALSE, sizeof(struct pending_ref)),
-		.tu_id		= NONE,
-		.tg_id		= NONE,		// [Claude] 0.9.0
-		.tu_archive_id	= NONE		// [Claude] 0.9.0 step 8
-	};
-	types_init(&coll);			// [Claude] 0.9.0
-
-	CXCompilationDatabase_Error	db_error;
-	CXCompilationDatabase		cdb = clang_CompilationDatabase_fromDirectory(build_dir, &db_error);
-
-	if(db_error != CXCompilationDatabase_NoError) {
-		fprintf(stderr, "Cannot load compile_commands.json from '%s'\n", build_dir);
-		return 1;
-	}
-
-	if(db_open(&coll.db, db_file) != SQLITE_OK)
-		return 1;
-
-	if(db_prepare(coll.db, &coll.sql) != SQLITE_OK)
-		return 1;
-
-	// [Claude] 0.9.0 the TG's rows go in before its TUs, which point at it
-	if(tg_list) {
-		if((coll.tg = tg_read(tg_list, tg_path)) == NULL)
-			return 1;
-
-		if((coll.tg_id = tg_store(&coll)) == NONE)
-			return 1;
-
-		// [Claude] 0.9.0 step 8.2
-		if(db_dir == NULL && tg_has_searched_archives(coll.tg)) {
-			fprintf(stderr, "%s searches archives of the build: their databases are needed (-D)\n", tg_path);
-			return 1;
-		}
-	}
-	coll.module_scope_id = db_resolve_scope(&coll, NONE, ST_module, coll.tg_id);	// [Claude] 0.9.0
-
-	coll.next_node_id = db_get_next_node_id(coll.db);
-	coll.index = clang_createIndex(0, 0);
-
-	CXCompileCommands	commands = clang_CompilationDatabase_getAllCompileCommands(cdb);
-	GHashTable		*done = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	struct collect_counts	counts = { 0, 0, 0 };
-
-	// [Claude] 0.9.0 step 8.2 the TG's own objects and whole archives first; then, from their symbols and the
-	// searched archives' databases, the members ld pulls
-	commands_collect(&coll, commands, wanted, done, CP_own, NULL, &counts);
-	if(coll.tg && db_dir && tg_has_searched_archives(coll.tg)) {
-		GHashTable *pulled = archives_pull_members(coll.tg, coll.db, db_dir);
-
-		if(pulled == NULL) {
-			counts.failed++;
-		}
-		else {
-			fprintf(stderr, "%u archive members pulled\n", g_hash_table_size(pulled));
-			if(archive_members_drop_unpulled(&coll, pulled))
-				counts.failed++;
-
-			commands_collect(&coll, commands, wanted, done, CP_pulled, pulled, &counts);
-			g_hash_table_destroy(pulled);
-		}
-	}
-
-	int n_failed = counts.failed;
-	fprintf(stderr, "%d collected, %d up to date, %d failed\n", counts.collected, counts.current, counts.failed);
-
-	// [Claude] 0.9.0 step 4b the shared rows removed TUs left, before the link undoes their references
-	if(coll.n_removed && db_collect_garbage(coll.db) != SQLITE_OK)
-		n_failed++;
-
-	// [Claude] 0.9.0 step 7 every run ends linked: the previous link undone, the TG linked again
-	if(link_static(&coll))
-		n_failed++;
-
-	clang_CompileCommands_dispose(commands);
-	clang_CompilationDatabase_dispose(cdb);
-	clang_disposeIndex(coll.index);
-
-	db_finalize(&coll.sql);
-	db_close(coll.db);		// [Claude] 0.9.0 5d
-
-	// [Claude] 0.9.0 The TG database is closed before types.db is written. A run with failed TUs leaves types.db
-	// as it was: its type space is short of those TUs
-	if(types_db && n_failed == 0) {
-		sqlite3 *tdb;
-
-		if(db_open_types(&tdb, types_db) != SQLITE_OK)
-			n_failed++;
-		else {
-			if(db_store_typespace(tdb, db_file, coll.tg))
-				n_failed++;
-
-			db_close(tdb);		// [Claude] 0.9.0 5d
-		}
-	}
-	else if(types_db)
-		fprintf(stderr, "%s not updated: %d TUs failed\n", types_db, n_failed);
-
-	g_hash_table_destroy(done);
 	g_hash_table_destroy(wanted);
-	g_hash_table_destroy(coll.file_ids);
-	g_hash_table_destroy(coll.file_hashes);
-	g_hash_table_destroy(coll.tu_file_ids);		// [Claude] 0.9.0 perf
-	g_array_free(coll.pending, TRUE);		// [Claude] 0.9.0
-	g_hash_table_destroy(coll.queued);
-	g_hash_table_destroy(coll.header_fns);		// [Claude] 0.9.0 step 6.1
-	g_hash_table_destroy(coll.rows);		// [Claude] 0.9.0 step 6.3
-	g_array_free(coll.pending_refs, TRUE);
-	types_free(&coll);			// [Claude] 0.9.0
-	tg_free(coll.tg);			// [Claude] 0.9.0
-	g_free(coll.root);
 	g_free(tg_db_file);			// [Claude] 0.9.0 step 8.2
 
-	return n_failed ? 1 : 0;
+	return status;
 }

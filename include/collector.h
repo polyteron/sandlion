@@ -8,10 +8,20 @@
 #include<stdint.h>			// [Claude] uint32_t type id lists
 
 #include "db_internal.h"		// [Claude] 0.9.0 5d the db layer (db/), with db/sandlion.h
+#include "store.h"			// [Claude] 0.9.0 5e the store layer (store/)
+
+// e_file_origin
+enum file_origin {
+	FO_none		= 0,
+	FO_native	= 1,
+	FO_compiler	= 2,
+	FO_system	= 3,
+	FO_extern	= 4
+};
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sandlion.sql
-#define SCHEMA_VERSION	"0.9.0"
+#define SCHEMA_VERSION	"0.9.2"		// [Claude] 0.9.0 6 implicit_call_expr (0x75); 0.9.2 e_block_kind 9 cleanup
 
 // Node kinds, Redwood's e_tree_kind ids (db/sandlion.sql)
 enum tree_kind {
@@ -76,6 +86,7 @@ enum tree_kind {
 	TK_call		= 0x72,
 	TK_paren	= 0x73,
 	TK_sizeof_expr	= 0x74,
+	TK_implicit_call_expr = 0x75,	// [Claude] 0.9.0 6 a call nobody wrote: callee and arguments as call's; op_a IC_* (a value)
 	TK_log_and	= 0x78,
 	TK_log_or	= 0x79,
 	TK_log_not	= 0x7A,
@@ -103,7 +114,8 @@ enum block_kind {
 	BK_loop_iter	= 5,
 	BK_case		= 6,
 	BK_default	= 7,
-	BK_return	= 8
+	BK_return	= 8,
+	BK_cleanup	= 9		// [Claude] 0.9.0 6 a cleanup run on a path leaving its block (implicit_call_expr)
 };
 
 // [Claude] 0.9.0 Redwood scope_types
@@ -132,6 +144,13 @@ enum decl_kind {
 #define FN_INLINE		(1 << 0)
 #define FN_VARIADIC		(1 << 1)
 #define FN_BUILTIN		(1 << 2)	// [Claude] 0.9.0 step 6.3 a compiler builtin: entity space, no tree, no symbol
+#define FN_CONSTRUCTOR		(1 << 3)	// [Claude] 0.9.0 6 __attribute__((constructor)): the C runtime calls it at load
+#define FN_DESTRUCTOR		(1 << 4)	// [Claude] 0.9.0 6 __attribute__((destructor)): the C runtime calls it at exit
+
+// [Claude] 0.9.0 6 implicit_call_expr categories (its op_a): when and why the call is made
+#define IC_CLEANUP		(1 << 0)	// __attribute__((cleanup)): on every exit from the declaring block
+// reserved, not filled: calls the compiler adds in place, decided when it generates code (struct copy, zero
+// initialization, stack protector, TLS access, libgcc helper, atomic library call)
 
 // cfg_edges.flags bits
 #define EDGE_REGULAR		(1 << 0)
@@ -294,11 +313,8 @@ struct collector {
 	// space then needs collecting
 	int			n_removed;
 
-	// resolved path -> file id, and file id -> current hash (GBytes)
-	GHashTable		*file_ids;
-	GHashTable		*file_hashes;
-	// [Claude] 0.9.0 perf: CXFile -> file id, for the current TU only (a CXFile belongs to its TU)
-	GHashTable		*tu_file_ids;
+	// [Claude] 0.9.0 5e the store layer's caches (store/store.h): file ids by path and by CXFile, file hashes
+	struct store		*store;
 
 	// [Claude] 0.9.0 the database's module scope, the current TU's scope
 	long			module_scope_id;
@@ -309,13 +325,14 @@ struct collector {
 	// queued in the current TU
 	GArray			*pending;
 	GHashTable		*queued;
+	// [Claude] 0.9.0 6 the TU's file-scope function declarations by name (CXCursor *), for cleanup functions
+	GHashTable		*tu_functions;
 	// [Claude] 0.9.0 step 6.1 the pending header functions by USR (struct header_fn), and the one whose
 	// references visit_reference is recording (NULL while it follows an own function or a variable)
 	GHashTable		*header_fns;
 	struct header_fn	*visiting;
-	// [Claude] 0.9.0 step 6.3 the TU's rows by USR ("U:" a function, variable or parameter, "S:" a stub), and the
-	// references of the trees written, filled in once every row exists (references_resolve)
-	GHashTable		*rows;
+	// [Claude] 0.9.0 step 6.3 the references of the trees written, filled in once every row exists
+	// (references_resolve); [Claude] 0.9.0 5e.2 the TU's rows by USR are the store layer's (struct store rows)
 	GArray			*pending_refs;
 
 	// next trees.id, nested set ids run across the database
@@ -339,19 +356,25 @@ long		tg_store(struct collector *);
 // cursors.c [Claude] 0.9.0 5d
 char *		cxstring_take(CXString);
 GArray *	cursor_get_children(CXCursor);
+int		cursor_has_attribute(CXCursor, const char *const *);		// [Claude] 0.9.0 6
+char *		cursor_get_attribute_argument(CXCursor, const char *const *);	// [Claude] 0.9.0 6
+extern const char *const emit_attributes[];
+extern const char *const cleanup_attributes[];
+extern const char *const constructor_attributes[];
+extern const char *const destructor_attributes[];
 
 // macros.c [Claude] 0.9.0 5d
 unsigned int	macro_get_expansion_offset(CXSourceLocation);
 
 // files.c
-long		cxfile_lookup_file_id(struct collector *, CXFile);
-long		path_lookup_file_id(struct collector *, const char *);
-GBytes *	file_get_current_hash(struct collector *, long, const char *);
-int		tu_is_current(struct collector *, long, GBytes *, long *);		// [Claude] 0.9.0 5d was db_tu_is_current
 char *		cxfile_get_path(CXFile);
 int		path_is_native(struct collector *, const char *);
+enum file_origin	file_get_origin(struct collector *, CXFile, const char *);	// [Claude] 0.9.0 5e store/files.c uses it
 
 int		inclusions_collect(struct collector *);		// [Claude] 0.9.0 from preprocessor.c (holding)
+
+// sandlion.c [Claude] 0.9.0 6
+CXCursor	variable_get_cleanup_function(struct collector *, CXCursor);
 
 // statements.c
 void		function_process_body(struct collector *, struct function_data *);
@@ -362,10 +385,11 @@ long		stmt_add(struct collector *, struct function_data *, CXCursor, int);	// [C
 // [Claude] 0.9.0 step 6.2 expression trees; add_calls_within is gone, calls are nodes of the expressions
 long		expr_add(struct collector *, struct function_data *, CXCursor, int);
 void		expr_add_children(struct collector *, struct function_data *, CXCursor, int);
+long		expr_add_cleanup_call(struct collector *, struct function_data *, CXCursor, CXCursor, int);	// [Claude] 0.9.0 6
 
 // types.c [Claude] 0.9.0
 void		types_init(struct collector *);
-void		types_tu_finish(struct collector *, int);
+void		types_tu_finish(struct collector *);
 void		types_free(struct collector *);
 long		get_dtype_from_cxtype(struct collector *, CXType);
 long		get_dtype_from_decl(struct collector *, CXCursor);
@@ -389,6 +413,4 @@ int		link_static(struct collector *);
 // archives.c [Claude] 0.9.0 step 8.2
 GHashTable *	archives_pull_members(struct tg_spec *, sqlite3 *, const char *);
 int		archive_is_whole(struct tg_spec *, long);
-void		row_record(struct collector *, const char *, CXCursor, long);	// [Claude] 0.9.0 step 6.3
-long		row_lookup(struct collector *, const char *, CXCursor);
 void		references_resolve(struct collector *);				// [Claude] 0.9.0 stage 3

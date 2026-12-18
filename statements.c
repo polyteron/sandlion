@@ -172,7 +172,7 @@ static void stmt_add_with_expression(struct stmt_ctx *ctx, enum tree_kind kind) 
 
 ////////////////////
 // [Claude] 0.9.0 step 6.2 A declaration statement; each variable's initializer, recorded for
-// variables.initializer_id
+// variables.initializer_id ([Claude] 0.9.0 6 and its cleanup function's implicit call)
 static void stmt_add_decl(struct stmt_ctx *ctx) {
 
 	stmt_add_node(ctx, TK_decl);
@@ -195,6 +195,13 @@ static void stmt_add_decl(struct stmt_ctx *ctx) {
 			}
 		}
 		g_array_free(parts, TRUE);
+
+		// [Claude] 0.9.0 6 a cleanup function: its implicit call, after the initializer
+		CXCursor cleanup = variable_get_cleanup_function(ctx->coll, var);
+
+		if(!clang_Cursor_isNull(cleanup))
+			expr_add_cleanup_call(ctx->coll, ctx->fd, var, cleanup, ctx->depth + 1);
+
 	}
 }
 

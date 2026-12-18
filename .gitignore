@@ -1,8 +1,8 @@
 sandlion
+tools/tu_symbols
 *.o
 db/schema.h
 db/schema.h.tmp
-db/types_schema.h
 *.db
 *.db-wal
 *.db-shm

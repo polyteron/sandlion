@@ -24,7 +24,7 @@
 // │   ├── expr_add_node ── tree_add_node
 // │   ├── expr_add_child ── expr_add_converted
 // │   ├── expr_set_op, expr_set_row
-// │   ├── string_literal_resolve ── string_literal_decode, db_resolve_literal (literal)
+// │   ├── string_literal_resolve ── string_literal_decode, literal_store (literal)
 // │   ├── literal_get_value (literal)
 // │   ├── cursor_get_first_token (sizeof, va_arg)
 // │   ├── type_ref_is_whole_operand ── macro_get_expansion_offset (sizeof)
@@ -258,9 +258,9 @@ static long string_literal_resolve(struct collector *coll, CXCursor cursor) {
 	long		id;
 
 	if(bytes == NULL)
-		id = db_resolve_literal(coll, spell, (int) strlen(spell));
+		id = literal_store(coll, spell, (int) strlen(spell));		// [Claude] 0.9.0 5e
 	else
-		id = db_resolve_literal(coll, bytes, len);
+		id = literal_store(coll, bytes, len);
 
 	g_free(bytes);
 	clang_disposeString(cxspell);
@@ -838,4 +838,35 @@ void expr_add_children(struct collector *coll, struct function_data *fd, CXCurso
 	g_array_free(children, TRUE);
 
 	return;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 The call the compiler makes for a variable declared with __attribute__((cleanup(...))) (var, and
+// function its cleanup function: _cleanup_free_ char *buf gives freep(&buf)), on every exit from the variable's
+// block. No expression is written for it, so its nodes are made here: an implicit_call_expr (op_a IC_CLEANUP, a
+// value), laid out as a call: the function's reference, then the variable's address. Each node's cursor is the
+// declaration it refers to, which references_queue resolves as it does a written reference's. The node index
+long expr_add_cleanup_call(struct collector *coll, struct function_data *fd, CXCursor var, CXCursor function, int depth) {
+
+	CXType	function_type = clang_getCursorType(function);
+	CXType	result_type = clang_getResultType(function_type);
+	CXType	var_type = clang_getCursorType(var);
+	long	call = tree_add_node(fd, coll, TK_implicit_call_expr, var, depth);
+	long	callee = tree_add_node(fd, coll, TK_func_ref, function, depth + 1);
+	long	address = tree_add_node(fd, coll, TK_addrof, var, depth + 1);
+	long	operand = tree_add_node(fd, coll, TK_var_ref, var, depth + 2);
+
+#define NODE_AT(n)	g_array_index(fd->nodes, struct node, (n))
+	NODE_AT(call).op[0]		= IC_CLEANUP;
+	NODE_AT(call).raw		|= OP_VALUE(0);
+	NODE_AT(call).dtype		= cxtype_get_dtype_or_none(coll, result_type);
+	NODE_AT(call).bound_right	= operand;
+	NODE_AT(callee).dtype		= cxtype_get_dtype_or_none(coll, function_type);
+	NODE_AT(callee).bound_right	= callee;
+	NODE_AT(address).bound_right	= operand;		// its type, a pointer to the variable's, is not a clang type here
+	NODE_AT(operand).dtype		= cxtype_get_dtype_or_none(coll, var_type);
+	NODE_AT(operand).bound_right	= operand;
+#undef NODE_AT
+
+	return call;
 }

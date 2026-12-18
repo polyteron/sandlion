@@ -10,6 +10,11 @@
 // EDGE_BRANCH marks the true side, the false side has neither EDGE_BRANCH nor EDGE_REGULAR.
 // Blocks with no predecessors are kept: code after a return, break or goto is unreachable but still has a block.
 // Empty blocks that only pass control on are removed once the function is built.
+// [Claude] 0.9.0 6 Cleanups: a declaration's implicit_call_expr (IC_CLEANUP) is not run where it is declared. From
+// the declaration on it is active; every path that leaves its block runs it, after the ones declared later in that
+// order back: falling off the block's end, return (every active one), break and continue (those declared inside
+// the loop or switch), goto (those the label is outside of). Each run is a cleanup block of its own on that path,
+// holding the implicit_call_expr node; the declaration's block does not run it
 
 ////////////////////
 struct cfg_ctx {
@@ -26,12 +31,23 @@ struct cfg_ctx {
 	// label node -> block, gotos waiting for their label's block: (block, label node, goto node)
 	GHashTable	*label_blocks;
 	GArray		*gotos;
+
+	// [Claude] 0.9.0 6 the active cleanups (implicit_call_expr nodes, in declaration order); how many were active
+	// where the innermost loop or switch began (break) and the innermost loop (continue); at each label and goto,
+	// a copy of the active ones (label node -> GArray, and one GArray per goto, in the order of gotos)
+	GArray		*cleanups;
+	guint		break_mark;
+	guint		continue_mark;
+	GHashTable	*label_cleanups;
+	GPtrArray	*goto_cleanups;
 };
 
 #define NODE(fd,n)	g_array_index((fd)->nodes, struct node, (n))
 #define BLOCK(fd,n)	g_array_index((fd)->blocks, struct block, (n))
 
 static long cfg_build(struct cfg_ctx *, long, long);
+static long tree_first_child(struct function_data *, long);
+static long tree_next_child(struct function_data *, long, long);
 
 ////////////////////
 static long cfg_new_block(struct cfg_ctx *ctx, enum block_kind kind) {
@@ -77,6 +93,53 @@ static void cfg_append_node(struct cfg_ctx *ctx, long block_idx, long node_idx) 
 	block->has_source = 1;
 
 	return;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 Run cleanups on the path from cur: the active ones above mark (cleanups, an array of
+// implicit_call_expr nodes), the last declared first, each in a cleanup block of its own after the one before.
+// Returns the last block, or cur when there is none to run; NONE when cur is NONE (no path)
+static long cfg_run_cleanups(struct cfg_ctx *ctx, long cur, GArray *cleanups, guint mark) {
+
+	if(cur == NONE)
+		return NONE;
+
+	for(guint i = cleanups->len; i > mark; i--) {
+		long call = g_array_index(cleanups, long, i - 1);
+		long block = cfg_new_block(ctx, BK_cleanup);
+
+		cfg_append_node(ctx, block, call);
+		cfg_add_edge(ctx->fd, cur, block, EDGE_REGULAR);
+		cur = block;
+	}
+
+	return cur;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 A copy of the active cleanups, for a label or a goto
+static GArray * cfg_copy_cleanups(struct cfg_ctx *ctx) {
+
+	GArray *copy = g_array_sized_new(FALSE, FALSE, sizeof(long), ctx->cleanups->len);
+
+	g_array_append_vals(copy, ctx->cleanups->data, ctx->cleanups->len);
+
+	return copy;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 A declaration's cleanups become active: its implicit_call_expr children with IC_CLEANUP
+static void cfg_add_cleanups(struct cfg_ctx *ctx, long decl) {
+
+	struct function_data *fd = ctx->fd;
+
+	for(long child = tree_first_child(fd, decl); child != NONE; child = tree_next_child(fd, decl, child)) {
+		struct node *node = &NODE(fd, child);
+
+		if(node->kind == TK_implicit_call_expr && (node->op[0] & IC_CLEANUP))
+			g_array_append_val(ctx->cleanups, child);
+
+	}
 }
 
 ////////////////////
@@ -174,10 +237,13 @@ static long cfg_build_if(struct cfg_ctx *ctx, long idx, long cur) {
 // Loop body with its break and continue targets
 static long cfg_build_loop_body(struct cfg_ctx *ctx, long body, long block, long break_to, long continue_to) {
 
-	long saved_break = ctx->break_to, saved_continue = ctx->continue_to;
+	long	saved_break = ctx->break_to, saved_continue = ctx->continue_to;
+	guint	saved_break_mark = ctx->break_mark, saved_continue_mark = ctx->continue_mark;	// [Claude] 0.9.0 6
 
 	ctx->break_to = break_to;
 	ctx->continue_to = continue_to;
+	ctx->break_mark = ctx->cleanups->len;
+	ctx->continue_mark = ctx->cleanups->len;
 	ctx->loop_depth++;
 
 	long end = body != NONE ? cfg_build(ctx, body, block) : block;
@@ -185,6 +251,8 @@ static long cfg_build_loop_body(struct cfg_ctx *ctx, long body, long block, long
 	ctx->loop_depth--;
 	ctx->break_to = saved_break;
 	ctx->continue_to = saved_continue;
+	ctx->break_mark = saved_break_mark;
+	ctx->continue_mark = saved_continue_mark;
 
 	return end;
 }
@@ -245,9 +313,14 @@ static long cfg_build_for(struct cfg_ctx *ctx, long idx, long cur) {
 	struct function_data	*fd = ctx->fd;
 	struct node		node = NODE(fd, idx);
 
+	guint mark = ctx->cleanups->len;		// [Claude] 0.9.0 6 the init declaration's cleanups end with the for
+
 	if(node.op[0] != NONE) {
 		cur = cfg_ensure_block(ctx, cur);
 		cfg_append_node(ctx, cur, node.op[0]);
+		if(NODE(fd, node.op[0]).kind == TK_decl)
+			cfg_add_cleanups(ctx, node.op[0]);
+
 	}
 
 	long head = cfg_new_eval_block(ctx, cur, BK_loop_eval, EDGE_LOOP);
@@ -281,6 +354,9 @@ static long cfg_build_for(struct cfg_ctx *ctx, long idx, long cur) {
 	if(node.op[1] != NONE)
 		cfg_add_edge(fd, head, exit, 0);
 
+	exit = cfg_run_cleanups(ctx, exit, ctx->cleanups, mark);		// [Claude] 0.9.0 6
+	g_array_set_size(ctx->cleanups, mark);
+
 	return exit;
 }
 
@@ -298,8 +374,10 @@ static long cfg_build_switch(struct cfg_ctx *ctx, long idx, long cur) {
 
 	long saved_break = ctx->break_to, saved_switch = ctx->switch_eval;
 	int saved_default = ctx->has_default;
+	guint saved_break_mark = ctx->break_mark;		// [Claude] 0.9.0 6
 
 	ctx->break_to = exit;
+	ctx->break_mark = ctx->cleanups->len;
 	ctx->switch_eval = eval;
 	ctx->has_default = 0;
 	ctx->branch_depth++;
@@ -314,6 +392,7 @@ static long cfg_build_switch(struct cfg_ctx *ctx, long idx, long cur) {
 
 	ctx->branch_depth--;
 	ctx->break_to = saved_break;
+	ctx->break_mark = saved_break_mark;
 	ctx->switch_eval = saved_switch;
 	ctx->has_default = saved_default;
 
@@ -346,12 +425,17 @@ static long cfg_build_case(struct cfg_ctx *ctx, long idx, long cur) {
 
 ////////////////////
 // [Claude] 0.9.0 5d A block's statements in order
+// ([Claude] 0.9.0 6 then, falling off its end, the cleanups declared in it, which end with it)
 static long cfg_build_block(struct cfg_ctx *ctx, long idx, long cur) {
 
-	struct function_data *fd = ctx->fd;
+	struct function_data	*fd = ctx->fd;
+	guint			mark = ctx->cleanups->len;
 
 	for(long child = tree_first_child(fd, idx); child != NONE; child = tree_next_child(fd, idx, child))
 		cur = cfg_build(ctx, child, cur);
+
+	cur = cfg_run_cleanups(ctx, cur, ctx->cleanups, mark);
+	g_array_set_size(ctx->cleanups, mark);
 
 	return cur;
 }
@@ -365,6 +449,7 @@ static long cfg_build_label(struct cfg_ctx *ctx, long idx, long cur) {
 
 	cfg_add_edge(fd, cur, block, EDGE_REGULAR);
 	g_hash_table_insert(ctx->label_blocks, GINT_TO_POINTER(idx), GINT_TO_POINTER(block));
+	g_hash_table_insert(ctx->label_cleanups, GINT_TO_POINTER(idx), cfg_copy_cleanups(ctx));	// [Claude] 0.9.0 6
 
 	long body = tree_get_body_child(fd, idx);
 
@@ -373,8 +458,9 @@ static long cfg_build_label(struct cfg_ctx *ctx, long idx, long cur) {
 
 ////////////////////
 // [Claude] 0.9.0 5d A jump: break, continue or return ends the block with an edge to its target (return marks its
-// block); control does not continue
-static long cfg_build_jump(struct cfg_ctx *ctx, long idx, long cur, long target, int edge) {
+// block); control does not continue. [Claude] 0.9.0 6 The cleanups active above mark (those the jump leaves) run on
+// the way
+static long cfg_build_jump(struct cfg_ctx *ctx, long idx, long cur, long target, int edge, guint mark) {
 
 	struct function_data *fd = ctx->fd;
 
@@ -383,6 +469,7 @@ static long cfg_build_jump(struct cfg_ctx *ctx, long idx, long cur, long target,
 	if(edge == EDGE_RETURN && BLOCK(fd, cur).kind == BK_normal)
 		BLOCK(fd, cur).kind = BK_return;
 
+	cur = cfg_run_cleanups(ctx, cur, ctx->cleanups, mark);
 	cfg_add_edge(fd, cur, target, edge);
 
 	return NONE;
@@ -400,6 +487,7 @@ static long cfg_build_goto(struct cfg_ctx *ctx, long idx, long cur) {
 	long pending[3] = { cur, node->op[0], idx };
 
 	g_array_append_vals(ctx->gotos, pending, 3);
+	g_ptr_array_add(ctx->goto_cleanups, cfg_copy_cleanups(ctx));		// [Claude] 0.9.0 6
 
 	return NONE;
 }
@@ -407,10 +495,13 @@ static long cfg_build_goto(struct cfg_ctx *ctx, long idx, long cur) {
 ////////////////////
 // [Claude] 0.9.0 5d Ordinary code (a declaration, asm, an expression, a computed goto's jump) in the current block;
 // returns that block
+// ([Claude] 0.9.0 6 a declaration's cleanups become active)
 static long cfg_build_code(struct cfg_ctx *ctx, long idx, long cur) {
 
 	cur = cfg_ensure_block(ctx, cur);
 	cfg_append_node(ctx, cur, idx);
+	if(NODE(ctx->fd, idx).kind == TK_decl)
+		cfg_add_cleanups(ctx, idx);
 
 	return cur;
 }
@@ -465,13 +556,13 @@ static long cfg_build(struct cfg_ctx *ctx, long idx, long cur) {
 			return cfg_build_case(ctx, idx, cur);
 
 		case TK_break:
-			return cfg_build_jump(ctx, idx, cur, ctx->break_to, EDGE_BREAK);
+			return cfg_build_jump(ctx, idx, cur, ctx->break_to, EDGE_BREAK, ctx->break_mark);
 
 		case TK_continue:
-			return cfg_build_jump(ctx, idx, cur, ctx->continue_to, EDGE_CONTINUE);
+			return cfg_build_jump(ctx, idx, cur, ctx->continue_to, EDGE_CONTINUE, ctx->continue_mark);
 
 		case TK_return:
-			return cfg_build_jump(ctx, idx, cur, ctx->fd->exit, EDGE_RETURN);
+			return cfg_build_jump(ctx, idx, cur, ctx->fd->exit, EDGE_RETURN, 0);
 
 		case TK_goto:
 			return cfg_build_goto(ctx, idx, cur);
@@ -568,6 +659,34 @@ static void cfg_prune_empty_blocks(struct function_data *fd) {
 }
 
 ////////////////////
+// [Claude] 0.9.0 6 Free a copy of the active cleanups
+static void cleanups_free(GArray *cleanups) {
+
+	g_array_free(cleanups, TRUE);
+}
+
+////////////////////
+// [Claude] 0.9.0 6 A goto's cleanups: those active at the goto (at_goto) past the ones it shares with the label
+// (at_label, NULL for a label never built), run from the goto's block from; returns the block the goto's edge
+// leaves from
+static long cfg_run_goto_cleanups(struct cfg_ctx *ctx, long from, GArray *at_goto, GArray *at_label) {
+
+	guint shared = 0;
+
+	while(at_label && shared < at_goto->len && shared < at_label->len) {
+		long goto_call = g_array_index(at_goto, long, shared);
+		long label_call = g_array_index(at_label, long, shared);
+
+		if(goto_call != label_call)
+			break;
+
+		shared++;
+	}
+
+	return cfg_run_cleanups(ctx, from, at_goto, shared);
+}
+
+////////////////////
 // Blocks and edges for a function whose tree is built; entry and exit blocks have no code
 void cfg_build_function(struct function_data *fd) {
 
@@ -580,7 +699,11 @@ void cfg_build_function(struct function_data *fd) {
 		.continue_to	= NONE,
 		.switch_eval	= NONE,
 		.label_blocks	= g_hash_table_new(g_direct_hash, g_direct_equal),
-		.gotos		= g_array_new(FALSE, FALSE, sizeof(long))
+		.gotos		= g_array_new(FALSE, FALSE, sizeof(long)),
+		// [Claude] 0.9.0 6
+		.cleanups	= g_array_new(FALSE, FALSE, sizeof(long)),
+		.label_cleanups	= g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify) cleanups_free),
+		.goto_cleanups	= g_ptr_array_new_with_free_func((GDestroyNotify) cleanups_free)
 	};
 
 	fd->entry = cfg_new_block(&ctx, BK_f_entry);
@@ -602,12 +725,19 @@ void cfg_build_function(struct function_data *fd) {
 
 		if(label != NONE && g_hash_table_lookup_extended(ctx.label_blocks, GINT_TO_POINTER(label), NULL, &target)) {
 			int is_back = label < jump;
+
+			// [Claude] 0.9.0 6 the cleanups active at the goto that are not at the label run on the way
+			from = cfg_run_goto_cleanups(&ctx, from, g_ptr_array_index(ctx.goto_cleanups, i / 3),
+				g_hash_table_lookup(ctx.label_cleanups, GINT_TO_POINTER(label)));
 			cfg_add_edge(fd, from, GPOINTER_TO_INT(target), EDGE_GOTO | (is_back ? EDGE_BACK : 0));
 		}
 	}
 
 	g_hash_table_destroy(ctx.label_blocks);
 	g_array_free(ctx.gotos, TRUE);
+	g_array_free(ctx.cleanups, TRUE);			// [Claude] 0.9.0 6
+	g_hash_table_destroy(ctx.label_cleanups);
+	g_ptr_array_free(ctx.goto_cleanups, TRUE);
 
 	cfg_prune_empty_blocks(fd);
 

@@ -243,6 +243,7 @@ INSERT INTO "e_tree_kind" (id, label) VALUES
     (0x72, 'call'),
     (0x73, 'paren'),
     (0x74, 'sizeof_expr'),
+    (0x75, 'implicit_call_expr'),	-- [Claude] 0.9.0 6 a call nobody wrote (cleanup); op_a IC_* flags (a value)
     -- 0x78 logical
     (0x78, 'log_and'),
     (0x79, 'log_or'),
@@ -691,6 +692,8 @@ CREATE TABLE "functions" (
 	-- [Claude] bits: 0 inline, 1 variadic (Redwood's TODO: roll is_inlined into flags)
 	-- [Claude] 0.9.0 step 6.3 bit 2 builtin: a compiler builtin (__builtin_expect), as GCC has it a function
 	-- declaration of a builtin class; entity space, one per name and prototype, no tree, no symbol, no declaration
+	-- [Claude] 0.9.0 6 bit 3 constructor, bit 4 destructor (__attribute__((constructor)), ((destructor))): called
+	-- by the C runtime at load and at exit, through .init_array and .fini_array; no tree has a call to them
 	flags		INTEGER NOT NULL DEFAULT 0,
 
 	-- tree structure, this is our function body
@@ -933,7 +936,8 @@ INSERT INTO "e_block_kind" (id, label) VALUES
 	(5, 'loop_iter'),	-- for loop iterator
 	(6, 'case'),
 	(7, 'default'),
-	(8, 'return');
+	(8, 'return'),
+	(9, 'cleanup');	-- [Claude] 0.9.0 6 a cleanup run on a path leaving its block: its implicit_call_expr node
 
 ----------------------------------------
 DROP TABLE IF EXISTS "basic_blocks";

@@ -23,7 +23,7 @@ struct tu_file {
 };
 
 ////////////////////
-// The collector's prepared statements, db_prepare (db_store.c)
+// The collector's prepared statements, db_prepare (db_write.c)
 struct db_statements {
 	sqlite3_stmt	*file_find;
 	sqlite3_stmt	*file_insert;
@@ -103,11 +103,16 @@ int		db_step_done(sqlite3 *, sqlite3_stmt *, const char *);
 long		db_step_find(sqlite3_stmt *);						// [Claude] 0.9.0
 long		db_step_insert(sqlite3 *, sqlite3_stmt *, const char *);		// [Claude] 0.9.0
 
+// db_signature.c [Claude] 0.9.0 5e.4: the signature format (no SQL), used by every layer
+void		checksum_add_str(GChecksum *, const char *);
+void		checksum_add_int(GChecksum *, long);
+int64_t		signature_finish(GChecksum *);
+
 // db_schema.c: a TG database (db/sandlion.sql) or a build's types.db (db/types.sql), made when new
 int		db_open(sqlite3 **, const char *);
 int		db_open_types(sqlite3 **, const char *);				// [Claude] 0.9.0
 
-// db_store.c
+// db_write.c (was db_store.c)
 int		db_store_typespace(sqlite3 *, const char *, struct tg_spec *);		// [Claude] 0.9.0
 int		db_prepare(sqlite3 *, struct db_statements *);
 void		db_finalize(struct db_statements *);
@@ -126,14 +131,17 @@ long		db_insert_function(struct collector *, struct function_data *, long, long,
 long		db_lookup_body(struct collector *, const void *, int);				// [Claude] 0.9.0
 int		db_insert_body(struct collector *, const void *, int, long);			// [Claude] 0.9.0
 int		db_insert_param(struct collector *, long, int, long, const char *);		// [Claude] 0.9.0
-long		db_resolve_scope(struct collector *, long, int, long);					// [Claude] 0.9.0
+long		db_lookup_scope(struct collector *, long, int, long);			// [Claude] 0.9.0 5e
+long		db_insert_scope(struct collector *, long, int, long);			// [Claude] 0.9.0 5e
 long		db_lookup_prototype_of_dtype(struct collector *, long);					// [Claude] 0.9.0
-long		db_resolve_location(struct collector *, long, unsigned int, unsigned int);
+long		db_lookup_location(struct collector *, long, unsigned int, unsigned int);	// [Claude] 0.9.0 5e
+long		db_insert_location(struct collector *, long, unsigned int, unsigned int);	// [Claude] 0.9.0 5e
 long		db_insert_declaration(struct collector *, int, long, long, long, long);
 int		db_set_declaration_definition(struct collector *, long, long);
 int		db_set_function_declaration(struct collector *, long, long);
 long		db_insert_variable(struct collector *, long, long, long, const char *, long, int, long);	// [Claude] 6.2 initializer
-long		db_resolve_literal(struct collector *, const void *, int);		// [Claude] 0.9.0 step 6.2, 8d
+long		db_lookup_literal(struct collector *, const void *, int);		// [Claude] 0.9.0 5e
+long		db_insert_literal(struct collector *, const void *, int);		// [Claude] 0.9.0 5e
 long		db_lookup_user_defined_type_of_dtype(struct collector *, long, int);			// [Claude] 0.9.0 step 6.3
 long		db_lookup_enum_constant(struct collector *, long, const char *);
 void		db_set_reference(struct collector *, long, int, long, long);
@@ -141,14 +149,20 @@ int		db_insert_nodes(struct collector *, struct function_data *);		// [Claude] 0
 void		db_set_initializer(struct collector *, long, long);
 long		db_lookup_shared_var_decl(struct collector *, long, long, const char *);
 long		db_lookup_shared_func_decl(struct collector *, long, long, const char *);	// [Claude] 0.9.0 6.1
-long		db_resolve_symbol(struct collector *, const char *, long, long, int, int, int);
+long		db_lookup_symbol(struct collector *, const char *, long);		// [Claude] 0.9.0 5e
+long		db_insert_symbol(struct collector *, const char *, long, long, int, int, int);	// [Claude] 0.9.0 5e
 int		db_set_entity_symbol(struct collector *, int, long, long);
 long		db_lookup_stub(struct collector *, int, long, long, long);
 long		db_insert_stub_function(struct collector *, long, long, long, const char *, int);
 long		db_lookup_builtin(struct collector *, const char *, long);		// [Claude] 0.9.0 step 6.3
-long		db_resolve_type_derivative(struct collector *, int, long);
-long		db_resolve_derived_type(struct collector *, int, long, int, const void *, int, long);
-long		db_resolve_prototype(struct collector *, const uint32_t *, int, int);
+long		db_lookup_type_derivative(struct collector *, int, long);		// [Claude] 0.9.0 5e.4
+long		db_insert_type_derivative(struct collector *, int, long);		// [Claude] 0.9.0 5e.4
+long		db_lookup_derived_type(struct collector *, int, long, int, const void *, int);		// [Claude] 0.9.0 5e.4
+long		db_insert_derived_type(struct collector *, int, long, int, const void *, int, long);	// [Claude] 0.9.0 5e.4
+void		db_set_derived_type_resolved(struct collector *, long);			// [Claude] 0.9.0 5e.4
+long		db_lookup_prototype(struct collector *, const uint32_t *, int, int);	// [Claude] 0.9.0 5e.4
+long		db_insert_prototype(struct collector *, const uint32_t *, int, int);	// [Claude] 0.9.0 5e.4
+void		db_insert_proto_param(struct collector *, long, int, long);		// [Claude] 0.9.0 5e.4
 long		db_lookup_user_defined_type(struct collector *, int, const void *, int);		// [Claude] 0.9.0 step 6.2 by content
 long		db_insert_record(struct collector *, const char *, long, unsigned int, unsigned int, const void *, int, int, long);
 int		db_insert_field(struct collector *, long, int, const char *, int, long, int, long);
@@ -165,4 +179,3 @@ int		db_clear_tg_links(struct collector *, long);
 int		db_insert_tg_static(struct collector *, long, int, long, int);
 int		db_insert_tg_needed(struct collector *, long, int, long);
 int		db_collect_garbage(sqlite3 *);			// [Claude] 0.9.0 step 4b
-int64_t		signature_finish(GChecksum *);		// [Claude] 0.9.0 the stored signature format, also types.c's

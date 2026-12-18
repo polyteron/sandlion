@@ -1,0 +1,695 @@
+SANDLION 0.9.0 WORKLOG (Redwood copy; the project was Sapling)
+==============================================================
+Current worklog. Supersedes linking_v9x.MD (older worklog, dated reference)
+wherever the two differ. Standard: Redwood ast.sql and cpg.sql; departures
+are made only for cases the Redwood schema did not anticipate.
+Tags: [DONE] implemented, [SETTLED] decided, not implemented, [PROPOSED] put
+forward, not confirmed, [OPEN] undecided.
+
+PRINCIPLE                                                           [SETTLED]
+Two separate things, never mixed:
+  scope        namespaces: where a name is visible and what it means. Pure:
+               only the boundaries and behaviors of the language and the
+               compiler/linker (C, GCC, ld/ELF). Rows sit in the scope C gives
+               them; module/dynamic only hold what the linker puts there.
+  entity space deduplicated storage: data instances that are essentially the
+               same, stored once whatever number of TUs use them: header
+               declarations, types, inline/static header functions (bodies),
+               and the like. No names, no visibility; never changes meaning.
+Linking (symbols) is the only place TUs' names meet.
+Earlier attempts placed shared rows in module scope to store them once; that
+used scope as storage and broke C's rules (static name collisions, lseek vs
+lseek64 under one stub). Withdrawn.
+
+------------------------------------------------------------------------------
+0. ORDER
+------------------------------------------------------------------------------
+1 types                                                              [DONE]
+2 build spec input, one DB per TG                                    [DONE]
+3 type signatures                                                    [DONE]
+4 entities (sections 4-8), in three stages:
+  4.1 functions: Sapling's symbols/tu_functions/calls/SRG removed; scopes
+      (module, tu), functions, func_params, function_bodies          [DONE]
+  4.2 variables, function/block scopes, declarations, locations      [DONE]
+      header static variables kept when referenced (directly or through a
+      kept function); their shared declaration has definition_id NULL.
+      Not yet: header variables with external linkage, extern variables
+      referenced (stubs, 4.3), sub_location_id (macros).
+  4.3 stubs, symbols                                                  [DONE]
+      link name from clang_Cursor_getMangling (asm labels applied);
+      e_bind_id GLOBAL until weak/alias attributes are read (tokenizing);
+      functions defined in headers with external linkage get no symbol;
+      compiler builtins (__builtin_*) get no stub or symbol.
+      Stubs keep type variants: one declaration and symbol seen with
+      different types in different TUs (glibc's pid_t, ssize_t defined in
+      several headers) gives one stub per type. Variants whose resolved
+      types (derived_types.resolved_dtype_id) agree are benign; ones that
+      disagree are mismatched declarations across TUs, a finding. Static
+      link binds every variant through the shared symbol.         [SETTLED]
+5 types.db per build, typespace signature                            [DONE]
+6 statement/expression trees
+  6.1 identity and write order: per-TU header functions by reachability
+      (visited set, recursion included); shared header bodies hashed with
+      their callees' declarations (callee_get_key: location + name, as types
+      through pointers; a callee differing between TUs under one
+      declaration leaves its callers matched to the first copy, accepted
+      provisionally). Write order: none needed, see 6.3.           [DONE]
+  6.2 expression nodes: Redwood kinds, GCC operand order (provisional),
+      dtype_id (operators hold the computed type; implicit conversions on
+      reference nodes), literals; expr 0x1F goes; a declaration's
+      initializer inside its decl node, variables.initializer_id -> it.
+      Slot table in db/sapling.sql (trees). Literal tables UNIQUE(value)
+      (departure). libclang limits: sizeof_type/alignof op_a only for a
+      lone type name (no operand type in the API: NULL for sizeof(int),
+      sizeof(struct s *), sizeof(S[3])); designators not recorded; wide
+      strings go to raw_literals as their spelling; \u escapes not
+      decoded; an expression libclang doesn't expose is a noop holding
+      its operands (counted by the test).                            [DONE]
+  6.3 references resolved to rows: var_ref/func_ref the TU's row (own
+      definitions, header static variables, header functions, locals),
+      a stub for what the TU only declares; in an entity-space tree an
+      external one is always its stub (body the same for every TU; static
+      link moves it). param_ref func_id*128+idx, const_ref enum_constants.
+      member/member_ptr: op_b records id, op_c field_idx (split, not
+      encoded). No write order: references are recorded as trees are
+      written and filled in at the end of the TU, when every row exists
+      (forward calls, recursion). Compiler builtins (__builtin_*) are
+      functions rows as GCC has them (a FUNCTION_DECL of a builtin class):
+      flags bit 2 FN_BUILTIN, entity space, one per name and prototype,
+      no tree, no symbol, no declaration; func_ref points at them like any
+      function (libbasic: 5543 func_refs, mostly __builtin_expect from
+      assert/_unlikely_, were NULL without them). Step 8: a builtin is
+      also any function declared implicitly (__atomic_thread_fence,
+      __sync_synchronize): clang declares a builtin at its first use, with
+      an extent of the name alone; these had been stubs, one per TU. libclang limit: an
+      access through an anonymous struct/union member (p->u) names the
+      inner record directly, without GCC's intermediate COMPONENT_REF.
+      CFG adjusted in 6.2.                                           [DONE]
+7 static link within a TG
+  7.1 binding (link.c, end of every run): each undefined module-scope
+      symbol bound (p_entity_id) when exactly one TU of the TG defines the
+      link name (same version and type); references on a bound stub get
+      op_a = the definition, op_b = the stub (undo record in the node: 2-3
+      bytes per linked reference, no table). Each run first unlinks
+      (op_a = op_b, bindings cleared), so a re-collected TU (-f) leaves
+      nothing dangling. Several definitions: unbound and reported (weak/
+      alias not tokenized). Archive TGs link within themselves; which
+      members a consumer pulls is step 8.                            [DONE]
+  7.2 exports and still-unresolved symbols ascend to dynamic scope: after
+      archives (8.1) and version scripts (OPEN), which decide what is still
+      unresolved and what is exported.
+8 cross-DB linking
+  8.1 archives dissolve: a static library is a list of objects (libtool
+      extracts and re-absorbs them for the same reason). An L line naming a
+      T of the list brings that archive's O lines, recursively, into the
+      linking TG's own objects, collected into its DB;
+      translation_units.archive_id records the archive (its L line's
+      translation_groups row), NULL for the TG's own. No cross-DB binding
+      for archives. Cost: an archive is parsed again for every TG that
+      links it.                                                      [DONE]
+  6.4 file-scope initializers (needed by 8.2, and by abstract functions:
+      const handler tables): a branch of trees per file-scope variable with
+      an initializer, root at depth 0, variables.initializer_id -> root
+      (Redwood: global initializers are branches in trees); the TU's own
+      variables and header static variables (TU rows); references filled
+      in and linked like functions'. Static locals were already in their
+      function's tree.                                               [DONE]
+  8.2 pulled members only: without --whole-archive ld copies only the
+      members that resolve an undefined symbol, transitively. Which ones
+      is decided from the archive's own DB (its member TUs' defined and
+      undefined symbols, as ld uses the archive map), before collecting:
+      only pulled members are parsed into the linking TG's DB; nothing is
+      collected and deleted. Needs the archive's DB first (build order).
+      ld's rules (binutils 2.44 bfd/elflink.c elf_link_add_archive_symbols,
+      ld/ldlang.c open_input_bfds, load_symbols):
+      - inputs in command-line order; an archive is searched where it is
+        placed, again at each placement; a --start-group/--end-group
+        group is searched again until no new undefined symbol appears
+      - within an archive: passes over its map until no pulled member
+        adds an undefined symbol
+      - a map entry pulls its member when the name is undefined (strong);
+        undefined weak: no; common: only when the member really defines
+        it; unreferenced or already defined: no; defined by a shared
+        library: yes when a regular object references it and this
+        archive comes first (first_hash)
+      - foo@@V in the map also matches references to foo@V and foo
+      - --whole-archive loads every member
+      The TG list carries the link command order: O, L, N lines as ld
+      reads them, a line per placement, G start/end for groups
+      (tools/barebear_tgs.pl); tg_read keeps them in tg->inputs.
+      TG databases: -D <dir>, one per TG at <dir>/<TG output>.db (not -d);
+      a TG that searches an archive of the build needs it, and stops when
+      the archive's DB is missing (collect it first, as the build does).
+      Ideal, later: in the install location, found through a cache like
+      ld.so.cache.
+      Run (sapling.c): pass 1 collects the TG's own objects and the
+      members of its --whole-archive archives; archives_pull_members (archives.c)
+      walks tg->inputs with ld's symbol table: own objects and whole
+      members from the TG's DB, searched archives' members from theirs
+      (TUs with archive_id NULL); members collected before but no longer
+      pulled are removed (archive_members_drop_unpulled); pass 2 collects the pulled.
+      A TU's symbols (db_lookup_tu_link_symbols): defined = its TU scope's;
+      undefined = module-scope symbols referenced from its functions'
+      trees and its variables' initializers, through shared header
+      functions transitively (a linked reference's stub is op_b).
+      Not modelled yet: shared libraries define nothing (dynamic phase),
+      weak undefined references pull (weak not tokenized), commons,
+      foo@@V for foo (.symver open). An archive's nested archives (its own
+      L lines) are searched only where the TG's own command line places
+      them.
+      test/pull_test.sh collects the archives a TG searches, then the TG.
+      Stubs (and their undefined symbols) come only from references
+      written in trees (references_resolve -> reference_resolve_row ->
+      stub_collect): visit_reference also sees references no expression
+      keeps (inside typeof: systemd's DLSYM_ARG checks) and made stubs for
+      them; libsystemd.so had 55 such symbols (zstd, lz4, bzip2, zlib,
+      lzma, the __sd_dlopen_anchor_* ones). Expressions dictate.
+                                                                [DONE]
+Trees come before linking: static link then covers every reference in the
+trees in one pass. Version labels for 6-8: open.
+
+------------------------------------------------------------------------------
+1. BUILD SPEC INPUT                                                    [DONE]
+------------------------------------------------------------------------------
+No JSON in Sapling or Redwood. tools/barebear_tgs.pl converts barebear.json
+to a TG list (.tgs), tab separated, stand-in until the SQLite spec schema
+(project.sql) is finished:
+  B  base directory
+  T  kind(ar|so|exe)  output  soname
+  O  object  srcfile
+  L  whole_archive  archive  cc_name      static input, link order
+  N  library  cc_name                     DT_NEEDED, link order
+Library outside the build: by cc_name (-lz, /usr/lib/.../libz.so -> z).
+Sapling: -s <list> -g <TG output>; one run per TG, one DB per TG. A compile
+command belongs to the TG by its -o object, else by its source.
+meta translation_group: a DB refuses a different TG.
+Not yet: version scripts in the list.
+
+------------------------------------------------------------------------------
+2. TG TABLES                                                           [DONE]
+------------------------------------------------------------------------------
+translation_groups  Redwood's: own TG + identity rows of every linked TG
+                    (v_filepath, so_name) or outside library (cc_name).
+translation_units.translation_group_id
+tg_static  (tg_id, seq, archive_id, whole_archive)   not in the output ELF
+tg_needed  (tg_id, seq, needed_id)                   DT_NEEDED, by soname
+dlopen (.note.dlopen, SD_ELF_NOTE_DLOPEN): own table, later. Its anchors
+(__sd_dlopen_anchor_<tag>, sd-dlopen.h SD_ELF_NOTE_DLOPEN_ANCHORED) are
+declared in C as hidden externs (asm label) but defined in inline asm: weak,
+hidden, %object, in a comdat .note.dlopen group, once per TU that uses the
+macro. Sapling sees only the C declaration, so they stay unbound
+module-scope symbols (35 in libsystemd-shared) until the dlopen table reads
+the notes.
+
+------------------------------------------------------------------------------
+3. TYPES, TYPESPACES                                                   [DONE]
+------------------------------------------------------------------------------
+Type ids are local to a DB. type_signatures (kind, type_id, signature):
+64 bits of a SHA1, as DWARF type signatures; one table.
+  kind: root_types id of the table: 22 typedefs, 23/24 records, 25 enums,
+        26 prototypes; 0 derived_types
+  named      "N", kind, content hash (no location: see below)
+  prototype  "P", is_variadic, signatures of dtype_list
+  derived    "D", root, quals, signature of p_definition (0), chain links
+Signature match = same type across DBs, confirmed against content (BTF
+dedup: hash narrows, full check confirms). Type identity is name and
+content, no location (step 6.2): glibc writes pid_t, uid_t, ssize_t ... in
+several headers, each guarded, and a location key made one type four rows
+(pid_t: sys/types.h, sched.h, fcntl.h, time.h) and every body or stub
+using it four. C (typedefs alias; 6.2.7 compatibility by tag and
+members), BTF dedup and Redwood's lexical shape agree. Differing content
+still differs (sockaddr variants). Rows keep where the storing TU saw
+them. An untagged type still counts by location where another type
+refers to it (it is only defined in place).                        [SETTLED]
+Incomplete/partial records: never upgraded; record_completions relates them.
+types.db (db/types.sql), one per build, written by sapling -T after each
+TG run (-s/-g), after the TG DB is closed:                           [DONE]
+  type_index (signature, tg_id, kind, type_id): where each type is; the
+    definitions stay in the TG DBs.
+  build_tgs: the TGs indexed, by output as the T lines name them, each
+    with its own composition signature (same recipe, over its own types)
+    taken when it was indexed. Recomputed from a TG DB, a mismatch means
+    that DB changed since: only that TG's part of the typespace is stale,
+    so recovery is per TG, not everything. Validation: deferred to the
+    dynamic linking phase, where how types.db is used gets decided. Only
+    a TG that helped compose a types.db and is later modified or
+    re-created is a problem (its signature no longer matches the copy in
+    types.db); adding a TG is not. Options noted: the new TG sits beside
+    the old one without invalidating the types.db's relations; the
+    re-written TG uses the old types.db as its reference to stay in sync
+    where it can; an overlay DB of corrections applied when the new TG is
+    referenced; or a whole new types.db, with relations between projects
+    rebuilt progressively.                                          [OPEN]
+  typespace (base, signature): the build's typespace, named by its
+    signature: SHA1 (first 8 bytes) over the distinct type signatures in
+    ascending order, 8 bytes big-endian each. It depends only on the
+    composition. Set by the run that finds every T line of the list
+    indexed; NULL while the build is incomplete. A run clears it, so a TG
+    recollected with different types gives a new signature and invalidates
+    whatever was built on the old one.
+  A run with failed TUs writes nothing to types.db.                [SETTLED] Hashing: GLib, already a
+  dependency (no Redwood sha256 needed).
+Cross-build equivalences precomputed centrally later, keyed by typespace
+signatures.
+
+------------------------------------------------------------------------------
+4. LOCATIONS                                                        [SETTLED]
+------------------------------------------------------------------------------
+One source_locations table (Redwood: file_id, line, col, sub_location_id).
+Extents: src_loc_id + a second column for the end, both into
+source_locations. New entity tables use it now; existing tables (trees,
+types, macros, skipped_ranges) move when their own step reworks them.
+What locations are for: mapping structure back to text, so a file, line
+and column can be relayed to the user; and, sparingly, lexical
+disambiguation inside Sapling/Redwood (declarations, macros). Never
+identity (a tree node is its id), never structure.                [SETTLED]
+Tree nodes carry no location: a function body's extent is its defining
+declaration's (src_loc_id .. src_range_end), a file-scope initializer's
+its variable's declaration; a node's owner is the nearest depth-0 root
+at or before its id. The per-node extent columns and from-macro flag go
+to holding with the macro code; the shared-body hash is structure only
+(no extents). Node-level positions for the user: Redwood's "locations on
+tree nodes", on hold.                                             [SETTLED]
+Node positions later, deferred until the design is settled: deltas,
+function bodies only, anchored to the body's defining declaration; either
+relative to the parent node (smallest numbers, summed along the path) or
+to the body's start (line offset + column, one lookup); a node from a
+macro takes its expansion position (where the macro is written in the
+function), so no macro state is kept. About two small integers per
+node.                                                           [PROPOSED]
+
+------------------------------------------------------------------------------
+5. SCOPES                                                           [SETTLED]
+------------------------------------------------------------------------------
+dynamic > module > tu > function > block (Redwood scope_types).
+tu, function, block: C's namespaces; UNIQUE(scope_id, name) is C's rule.
+module, dynamic: the linker's (static: link name; dynamic: link name +
+version, .dynsym).
+function: parameters + outermost body locals (C11).
+block: only blocks that bind variables (GCC prunes empty BLOCKs).
+Everything a TU declares or defines, its headers' included, is in its TU
+scope or below, as in GCC (one decl per TU).
+
+------------------------------------------------------------------------------
+6. DECLARATIONS, ENTITY SPACE
+------------------------------------------------------------------------------
+Only referenced or defined declarations kept.                       [SETTLED]
+Header declarations are entity space: one stored instance per distinct
+declaration, key kind + location + type signature.                  [SETTLED]
+A TU reaches the declarations it saw through its entity rows: a definition
+in its scope or a shared stub, each with declaration_id; type declarations
+through tu_types.                                                   [SETTLED]
+No storage information on declarations (types, functions and variables
+differ); storage is on variables.                                   [SETTLED]
+
+------------------------------------------------------------------------------
+7. FUNCTIONS, VARIABLES, SYMBOLS                                    [SETTLED]
+------------------------------------------------------------------------------
+functions  Redwood columns; flags (bit0 inline, bit1 variadic) replaces
+           is_inlined/is_variadic. No entry/exit block columns: blocks of
+           kind f_entry/f_exit. Extent on the definition's declaration.
+           A static function in a header: one declaration, one definition,
+           in entity space: a single functions row with no scope holding the
+           body (tree, CFG, its function/block scopes, locals), stored once,
+           deduplicated at write time by content; its declaration's
+           definition_id points at it. No per-TU rows: static only sets the
+           namespace (internal linkage) for functions.            [SETTLED]
+           A static variable in a header: static sets namespace and storage;
+           each TU has its own object, so one variables row per TU in its TU
+           scope; its initializer content is entity space.         [SETTLED] A header
+           static the TU never references (directly or through a kept
+           function) is not kept: no row, no body, as for unreferenced
+           declarations; GCC does not emit it either.          [SETTLED]
+           A header static function whose body references a per-TU row (a
+           header static variable, or a function stored per TU) is stored
+           per TU: a row in the TU's scope with its tu_id, as GCC emits a
+           copy per TU. This propagates up its callers. Making the
+           variable entity space instead would push its identity onto the
+           callers, through calls and recursion without bound.   [SETTLED]
+           Mechanism (step 6): build the TU's trees with references as
+           cursors; hash header functions per strongly connected component
+           of the call graph (recursion), with the identities of the
+           components they reference, plus the TU when per-TU; write found
+           ones by id, new ones with ids allocated before their trees.
+           tu_functions dropped.
+stubs      a function or variable with no authority and no body (GCC: decl
+           with DECL_EXTERNAL): a functions/variables row, tree_id NULL /
+           e_store_class extern, db_bind_id 0. An extern is not TU level: the
+           stub is entity space, one row per (declaration, symbol), shared by
+           every TU that references it; scope_id NULL (departure: Redwood has
+           scope_id NOT NULL). name = C name, type from its declaration,
+           declaration_id -> the shared declaration, symbol_id -> the
+           undefined symbol in module scope (link name). lseek vs lseek64:
+           different declaration and symbol, different stubs. References in
+           trees point into functions/variables only (one axis). Static link
+           moves references from the stub to the definition.       [SETTLED]
+variables  Redwood columns. db_bind_id: block node that bounds an automatic
+           variable's lifetime (GCC BIND_EXPR); 0 = not bound to a block
+           (static storage, extern, thread-local). e_store_class gives the
+           space (GCC flags: TREE_STATIC, DECL_EXTERNAL, DECL_THREAD_LOCAL_P).
+           initializer_id NULL until trees.
+symbols    Redwood's, unchanged: external linkage only, link name
+           (clang_Cursor_getMangling), version, e_type_id (FUNC -> functions,
+           OBJECT/TLS -> variables, so p_entity_id needs no kind),
+           e_bind_id, e_visibility_id. No usr column.
+
+------------------------------------------------------------------------------
+8. DROPPED                                                          [SETTLED]
+------------------------------------------------------------------------------
+Sapling's USR symbols table, calls, sym_locations, srg_edges, e_sem_rel_type,
+srg.c, tu_functions. The SRG stood in for missing expression trees.
+Calls: trees (call node 0x72; callee func_ref 0x2A or a pointer expression),
+then cpg.sql calls derived from trees, keyed by the call node (blocks split
+at calls cannot tell nested calls apart: f(g(x), g(y))).
+
+------------------------------------------------------------------------------
+8a. HOLDING                                                          [DONE]
+------------------------------------------------------------------------------
+Old Sapling code that is scanbear's, kept for reuse in holding/ (repo paths
+kept), out of the build and the schema:
+  macros.cpp, preprocessor.c (skipped ranges; its inclusion tracking stays,
+  moved to files.c: tu_files decides whether a TU is current),
+  locations.c (per-node extents, from-macro flag), holding/db/macros.sql
+  (skipped_ranges, macros, macro_params, macro_tokens, e_macro_subst,
+  macro_uses, macro_args), holding/db/sql_macros.c (their statements,
+  sql_*_macro*, the unused-macro collection, bind_extent),
+  holding/include/macros.h (struct extent, struct macro_token, flags),
+  holding/Makefile.macros (the C++ build that linked libclang-cpp).
+Sapling builds as plain C against libclang. trees has no location
+columns; goto back edges go by node order (source order).
+Deleted (SRG remains): struct call_site, function_data.calls, the CFG's
+call-to-block attribution; nothing read it.
+
+------------------------------------------------------------------------------
+8b. PROFILE                                                            [DONE]
+------------------------------------------------------------------------------
+test/profile_test.sh (perf, dwarf call graphs; needs perf_event_paranoid 1).
+libbasic, 129 TUs: old build 2:28 wall (101 s system: clang_annotateTokens
+ran a thread per node); holding build 0:34.5 (8.5 s system).
+Fixed after the holding profile:
+- realpath per file lookup (14.7%): cxfile_lookup_file_id() caches CXFile -> id per TU
+  (tu_file_ids); cxfile_get_path() uses clang_File_tryGetRealPathName() and
+  realpath() only when that is empty.
+- DetailedPreprocessingRecord dropped (cursor_is_in_main_file on every macro and
+  inclusion cursor); nothing uses them since holding.
+- -W options removed before parsing (Clang's "did you mean" edit distance
+  for unknown ones, 11.2%); -Wp, -Wl, -Wa, kept; the args hash still covers
+  all arguments.
+After them: 0:21.6 wall (1.5 s system), libclang parsing 61%, SQLite 18%.
+Tuning stopped here. Left open: stub_function_find / stub_variable_find go
+through UNIQUE(scope_id, ...) with scope_id IS NULL, walking every
+entity-space row and stub per lookup; an index on functions(symbol_id) and
+variables(symbol_id) would serve them (schema change, not made).
+
+------------------------------------------------------------------------------
+8c. ENTITY-SPACE GC                                                    [DONE]
+------------------------------------------------------------------------------
+db_collect_garbage (db/sql.c), at the end of a run that removed TUs
+(re-collected, archive members no longer pulled), before the static link.
+Mark and sweep, so header functions that only call each other go too (the
+old unused-macro pass, repeated NOT EXISTS, kept such cycles):
+  mark   from the TUs' own rows (functions with a tu_id, initializers of
+         variables in a TU scope) through func_ref/var_ref in the trees,
+         into shared header functions, transitively; a linked reference
+         to its stub (op_b)
+  sweep  functions without tu_id not marked (shared header functions,
+         stubs, builtins) with trees, CFGs, params, function/block scopes
+         (locals, their declarations), function_bodies; stub variables not
+         marked; module-scope symbols, shared declarations, source
+         locations, literals nothing has.
+Types are not collected within a TG database: a typespace is collected
+across TGs (multi-TG builds).
+db_delete_tu also removes the initializer trees of the TU's variables
+(they were left behind).
+test/gc_test.sh: a TG collected fresh (reference), and collected with its
+searched archives made --whole-archive then as linked (work: members
+dropped, GC run); same rows per table expected, no reference to a missing
+row. libsystemd.so: 27 members dropped, every table the same, no missing
+references. The last run (no parsing) took 242 s, 99% in SQLite: the pull's
+db_lookup_tu_link_symbols (56%) and the GC's mark (43%) had SQLite build a
+temporary index on trees.e_node_kind over every node and walk every
+reference for each tree range; +n.e_node_kind makes it read each range by
+its ids (and bodies is MATERIALIZED for the two selects that read it).
+
+------------------------------------------------------------------------------
+8d. LITERALS                                                      [SETTLED]
+------------------------------------------------------------------------------
+How a literal is read is on its node: the kind (int_lit, float_lit,
+char_lit, str_lit) and dtype_id (the C type), as GCC's INTEGER_CST and
+REAL_CST take their type from the tree.
+  int_lit, char_lit  op_a the value (an unsigned one's bits): an INTEGER
+                     column holds any 64-bit value; struct node raw bit
+                     OP_VALUE(slot) stores it as it is, -1 included
+  float_lit          op_a the double's bits
+                     NULL when libclang cannot evaluate the literal
+  str_lit            op_a a raw_literals row
+raw_literals (BLOB) holds every literal that does not fit an operand: a
+string's bytes (SQL functions on TEXT stop at a NUL; equality and prefix
+searches use the index as TEXT's do, substring search (instr) scans
+either way; the element type, char, char16_t, char32_t or wchar_t, is the
+node's dtype_id; a wide string is its spelling until it is decoded);
+later values wider than 64 bits (long double, __int128, _Float128) and
+packed arrays. numeric_literals and string_literals are gone.
+Open: constructed data (arrays, initializer lists). LLVM keeps an array of
+plain scalar constants packed (ConstantDataArray) and anything else per
+element (ConstantArray); GCC 15's RAW_DATA_CST packs runs of byte-sized
+initializer elements. A packed array would be one node and a raw_literals
+row; handler tables (function and variable references, nested records)
+stay element nodes.
+
+------------------------------------------------------------------------------
+8e. REVISION PASS (queue item 5)
+------------------------------------------------------------------------------
+5a inventory: inventory_0.9.0.MD (files, functions and callers, dead code
+   and duplication, layering, style rules against the code).    [DONE]
+5c renames: every function named by the rules (actions, interrogatives,
+   domain prefixes, visit_ for callbacks, the review notes' names as
+   given); sql_* -> db_*; struct named -> struct user_defined_type,
+   struct sql_statements -> struct db_statements. Map: inventory section
+   7. Function names elsewhere in this worklog are the new ones. [DONE]
+5b style rules: an empty line after every braceless branch; no long
+   long; no single-character names but i j k n; if/else-if cascades and
+   designated-initializer tables for the switches (stmt_add's
+   stays, as the notes allow; expr_add's goes with its breakout
+   in 5d); no one-line case statements; no function written as one return
+   expression. Inventory section 5.                              [DONE]
+5d duplicates merged: cxstring_take and cursor_get_children (with
+   visit_child) in cursors.c; macro_get_expansion_offset in macros.c (the
+   notes: under macros); hash_add_* and signature_add_* are one pair,
+   checksum_add_str/checksum_add_int (GChecksum *).              [DONE]
+5d the expression switch broken out: expr_add_<kind>, one per node kind,
+   with struct expr_ctx, dispatched by expr_add_converted;
+   tree-node functions are (decl|stmt|expr)_add_<x> (stmt_add,
+   stmt_add_children, expr_add, expr_add_children, decl_add), the short
+   forms as in bonsai. expr_add_converted dispatches with a switch: a
+   switch is fine where each case only hands off (the rule is against case
+   bodies full of statements).                                  [DONE]
+5d no nested calls inside compound (&& / ||) evaluations: each call's
+   result in a named local first (14 places); stmt_is_attributed for the
+   unexposed-statement test. Plain libclang call chains elsewhere stay (the
+   interface is C++ wrapped in C).                               [DONE]
+5d the switch rule applied across the source: a switch is fine where each
+   case only hands off (one call, assignment or return); a case body full
+   of statements is what the rule forbids. 5b's cascades that were pure
+   dispatch are switches again (getopt; expr_add_reference's and
+   expr_add_literal's tree kinds; cxtype_resolve_user_defined_type), and
+   the ones with real work per branch were broken out into a function per
+   kind behind a switch:
+     cfg_build            cfg_build_block, _label, _jump (break, continue,
+                          return), _goto, _code, _noop
+     stmt_add             stmt_add_<kind> with struct stmt_ctx, as
+                          expr_add (with_statements, with_expression, decl,
+                          asm, case, if, switch_or_while, do, for, goto,
+                          other)
+     archives_pull_members archives_add_object, _add_archive (_add_whole,
+                          _get_searched), _search_group; struct pull_ctx
+     type_walk_ref        type_walk_ref_edges, _hash, _partial
+     type_walk            type_walk_atomic, _pointer, _array, _vector,
+                          _function, _root
+     user_defined_type_walk  user_defined_type_walk_record, _typedef, _enum
+     store_user_defined_type user_defined_type_store_record, _typedef, _enum
+     type_decompose       type_decompose_link, _user_defined, _function,
+                          _root
+   No output change intended; the pull and GC checks pass; the rest needs
+   gc_test.sh on a real build.                                   [DONE]
+5d renamed Sandlion: binary sandlion, sandlion.c, include/collector.h,
+   db/sandlion.sql, default ./sandlion.db. Test scripts read SANDLION_DIR,
+   or SAPLING_DIR from a params file made before the rename. holding/ keeps
+   the old names (not built). Inventory section 8.               [DONE]
+5d layering: db/sql.c split into db/db.c (connections, transactions,
+   helpers), db_schema.c, db_store.c (the collector's writes), db_read.c
+   and db_link.c (the consumer side); db/sandlion.h is the consumer
+   interface (reads and the link writes, no general insert or delete),
+   db/db_internal.h the collector's. Every SQL statement and sqlite3_* call
+   is in db/; the db layer calls nothing in the collector
+   (db_tu_is_current became tu_is_current in files.c, signature_finish
+   moved to db_store.c). Inventory section 8.                    [DONE]
+5e store layer (store/) between the libclang code and the db layer: it
+   decides whether a row exists (its caches, then the database), adds it
+   when not, and returns the id; the libclang code calls no db_* and keeps
+   no id cache. The db layer runs one statement per call: a find-or-add
+   db_resolve_* is split into db_lookup_* and db_insert_*, the choice
+   made in store/. db/db_store.c renamed db/db_write.c. Order: literals
+   and files, then entities, functions (sandlion.c's stores), types.
+   5e.1 literals and files: store/literals.c literal_store (was
+        db_resolve_literal; no cache, none profiled as needed);
+        store/files.c the file ids by path and by CXFile, file hashes,
+        tu_is_current, tu_file_store (was visit_inclusion's body);
+        files.c keeps paths, origins and the inclusion walk; the caches
+        left struct collector for struct store.                [DONE]
+   5e.2 entities: store/entities.c location_store, declaration_store,
+        shared_function_declaration_store, variable_store, scope_store,
+        symbol_store, entity_set_symbol, stub_store, builtin_store,
+        reference_store, and the rows by USR (row_record, row_lookup;
+        the cache moved to struct store). entities.c reads the cursors
+        into struct declaration, variable, symbol, stub (decl_read).
+        db_resolve_location, _scope, _symbol split into lookup and
+        insert.                                                [DONE]
+   5e.3 functions: store/functions.c tu_store, tu_remove,
+        function_lookup_body, function_store (with its body hash),
+        function_set_declaration, param_store, initializer_store.
+        sandlion.c keeps the run itself through the db layer: opening,
+        statements, transactions, archive member lookup, GC, types.db.
+                                                               [DONE]
+   5e.4 types: store/types.c derived_type_store (with type_derivative_
+        store), prototype_store, user_defined_type_lookup, record_store,
+        typedef_store, enum_store (each with its signature), field_store,
+        enum_constant_store, typedef_set_chain, tu_type_store; the
+        run-wide id caches (dv_ids, dtype_ids, proto_ids) moved to struct
+        store, dropped after a rollback by store_tu_finish. types.c keeps
+        taking types apart, hashing and Tarjan; its former stores are
+        *_collect (user_defined_type_collect, _collect_record, _typedef,
+        _enum, typedef_collect_chain), visit_field, visit_enum_constant,
+        dtype_resolve_id. enum root_type and struct link moved to
+        store/store.h. checksum_add_str/int and signature_finish in
+        db/db_signature.c (no SQL; every layer uses the format).
+        db_resolve_type_derivative, _derived_type, _prototype split.
+                                                               [DONE]
+   No libclang file calls db_* now; tgs.c, link.c, archives.c and
+   sandlion.c's run management do (run-level, not per-row).
+5f main's exits: every resource freed on every path, no goto: main ->
+   build_collect (compile database) -> collector_open, collector_run,
+   typespace_update; collector_free frees what was made, whatever stage
+   the run stopped at.                                           [DONE]
+
+------------------------------------------------------------------------------
+8f. DYNAMIC (queue item 6)
+------------------------------------------------------------------------------
+6.0 symbols against the build's outputs (test/symbols_test.sh, with
+    tools/tu_symbols, a db/sandlion.h consumer: each TU's defined and
+    referenced link symbols): per object (each TU against its .o, nm),
+    the linked output (its global definitions Sandlion's; Sandlion's in
+    it or dropped by --gc-sections; its undefined among those left
+    unbound), and the pull (no unpulled member defines what the output
+    has and Sandlion lacks). Expected differences counted by category.
+    systemd 262.2 links with --gc-sections and compiles with
+    -ffunction-sections -fdata-sections; no LTO. Every symbol step is
+    checked here.                                                  [DONE]
+    First run (libsystemd.so.0.45.0): pull clean; libc-wrapper.a exact.
+    Found:
+    - library functions (strlen, malloc, free, memcpy) taken for compiler
+      builtins: clang declares a library builtin implicitly ahead of the
+      header's declaration, so the canonical declaration is the implicit
+      one. cursor_is_builtin now gets the declaration a use refers to
+      (stub_collect, reference_resolve_row).                         [DONE]
+    - external definitions in included files (arphrd-to-name.inc,
+      filesystems' gperf output) had no symbol (4.3's header rule): a
+      file-scope definition is the TU's own (cursor_is_own) in its own
+      file, or with external linkage anywhere it includes, an inline
+      function aside (C99 6.7.4: an inline definition emits no symbol).
+                                                                     [DONE]
+    - calls through __attribute__((cleanup)) (systemd's _cleanup_*:
+      strv_free, safe_close, free) are in no tree: GCC lowers them to
+      calls at scope exit.                                          [OPEN]
+    Second run: both fixes confirmed (only the dlopen anchors left among
+    object-only definitions; the builtin rows are compiler builtins).
+    - a stub's link name came from the canonical declaration: for a
+      library function, clang's implicit one, without the header's asm
+      label (fopen, sscanf instead of fopen64, __isoc99_sscanf). Now
+      from the declaration referred to.                              [DONE]
+    - library calls the compiler rewrites (strstr with a one-character
+      needle, fputs and fprintf of constants -> fwrite, strcpy, abs):
+      expected.
+    - __progname, __progname_full: from inputs outside the build (crt,
+      libc_nonshared.a); the test counts those by itself (no object of
+      the TG references them).
+    - bus_standard_errors: a header static marked used (systemd's
+      BUS_ERROR_MAP_ELF_USE) is emitted though nothing references it.
+      Header static definitions marked used or retain are now kept as if
+      referenced (cursor_is_marked_used: libclang exposes neither
+      attribute, so the declaration is printed without its body and its
+      attribute lists read).                                         [DONE]
+    - calls through __attribute__((cleanup)): a new node kind,
+      implicit_call_expr (0x75; Redwood leaves 0x75 free), for calls
+      nobody wrote: laid out as a call (callee reference, arguments), op_a
+      a value of IC_* flags, when and why it is made: IC_CLEANUP (on every
+      exit from the declaring block); the others reserved for calls the
+      compiler adds in place (struct copy, zero init, stack protector,
+      TLS, libgcc, atomics), not filled. For _cleanup_free_ char *buf:
+      under buf's declaration, implicit_call_expr(IC_CLEANUP) ->
+      func_ref freep, addrof(var_ref buf). The cleanup function is read
+      from the printed declaration (cursor_get_attribute_argument) and
+      found by name among the TU's file-scope function declarations;
+      visit_reference follows it as a written call's function, so its
+      body (freep -> mfree -> free) is kept. functions.flags bits 3
+      constructor, 4 destructor (the C runtime calls them, no call site).
+      SCHEMA_VERSION 0.9.1.                                          [DONE]
+      cfg.c places it: from its declaration on a cleanup is active; every
+      path leaving its block runs the active ones it leaves, the last
+      declared first, each in a cleanup block (e_block_kind 9 cleanup,
+      holding the implicit_call_expr node): falling off the block's end
+      (and a for's end, for its init declaration), return (all), break
+      and continue (those declared inside the loop or switch), goto
+      (those the label is outside of). The declaration's block does not
+      run it. Checked on hand-built trees (returns, a loop's break and
+      continue, a goto out of an inner block). SCHEMA_VERSION 0.9.2. The
+      runs above were made without it (cfg.c, collector.h and sandlion.sql
+      had not been extracted).                           [DONE, untested]
+      Not covered: cleanups inside statement expressions (the CFG does
+      not descend into expressions); a goto's cleanup blocks take depth
+      0. The CPG's calls will take implicit_call_expr as well as call.
+    - db_lookup_tu_link_symbols listed as undefined names the TU itself
+      defines: a shared header function's body (cg_path_get_unit, the same
+      body for every TU) refers to the stub of cg_path_get_unit_full, and
+      cgroup-util.c defines it. Its object has no undefined entry for it.
+      Now left out of undefined (also what archive pulling reads). Fifth
+      run: the Sandlion-only undefined are now only library calls the
+      compiler rewrote or expanded (strstr, fputs, memcpy, abs, labs,
+      strcpy, strchr, stpcpy, memset).                               [DONE]
+    - __sd_dlopen_anchor_*: defined in inline asm (see 2. TG TABLES).
+    Test categories: version nodes (absolute symbols), crt and
+    libc_nonshared.a undefined symbols; diagnostics: builtin rows, where
+    an object-only definition is declared, and for each Sandlion-only
+    undefined name one TU has, the code referring to its stub (an own
+    function, an initializer, or a header function with its callers,
+    "(cleanup)" for a cleanup call).
+    Design and steps summary: the Claude doc "Sapling working document".
+    Third and fourth runs (systemd 262.2): only the dlopen anchors among
+    object-only definitions; object-only undefined are only what the
+    compiler adds (__stack_chk_fail, _GLOBAL_OFFSET_TABLE_, __tls_get_addr,
+    fwrite, memset, fputc); gc_test equal, 0 missing references. New
+    baseline: functions 6853, symbols 5197, declarations 38166,
+    source_locations 62129, trees 865826. The cfg cleanup placement is
+    checked only on hand-built trees.
+    gc_test.sh on the self-reference fix: equal, 0 missing references,
+    the same 119 members pulled and 27 dropped; counts as the baseline
+    above. 6.0 closed.
+6a exports: next (version scripts in the TG list, binutils 2.44 rules).
+
+------------------------------------------------------------------------------
+9. OPEN
+------------------------------------------------------------------------------
+- .symver in source: versioned names at the static level (stub/symbol key
+  link name + version).
+- Abstract functions (calls through pointers): one per pointer location or
+  one per call site; abstract_function_mapping rows record how found:
+  const initializer (exact), value flow, prototype match.
+- PLT-like and object location tables (cross-DB).
+- Version scripts in the TG list.
+- Entity space GC: see 8c.
+- ld defines __start_<sec> and __stop_<sec> for every input section whose
+  name is a C identifier (ld/ldlang.c lang_init_start_stop); systemd's
+  SYSTEMD_BUS_ERROR_MAP leaves the two unbound until section attributes
+  are collected.
+- A TU whose object leaves the TG (its O line gone from the list) stays in
+  the TG's DB: nothing removes TUs the TG no longer has.

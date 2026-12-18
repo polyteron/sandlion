@@ -29,6 +29,7 @@ int		db_rollback(sqlite3 *);
 int		db_lookup_archive_members(sqlite3 *, long, GPtrArray *);
 int		db_lookup_tu_link_symbols(sqlite3 *, long, GHashTable *, GHashTable *);
 long		db_lookup_tu_of_source(sqlite3 *, const char *);
+int		db_lookup_tus(sqlite3 *, GPtrArray *);			// [Claude] 0.9.0 6
 void		archive_member_free(gpointer);
 
 // db_link.c: link a module scope's undefined symbols (module, a scopes id); counts, -1 on failure

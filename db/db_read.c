@@ -4,6 +4,7 @@
 // db_lookup_archive_members ── db_bind_id
 // db_lookup_tu_link_symbols
 // db_lookup_tu_of_source
+// db_lookup_tus
 // archive_member_free
 
 #include<stdio.h>
@@ -43,11 +44,39 @@ int db_lookup_archive_members(sqlite3 *db, long archive_id, GPtrArray *members) 
 }
 
 /////////////////////////////////
+// [Claude] 0.9.0 6 Every TU of a TG database, its own and those archives dissolved into it, each a struct
+// archive_member (tu_id and source; free with archive_member_free), appended to tus. SQLITE_OK or the error
+int db_lookup_tus(sqlite3 *db, GPtrArray *tus) {
+
+	sqlite3_stmt	*stmt;
+	int		result;
+
+	result = sqlite3_prepare_v2(db,
+		"SELECT u.id, f.name FROM \"translation_units\" u JOIN \"files\" f ON f.id = u.file_id ORDER BY u.id;",
+		-1, &stmt, NULL);
+	if(result != SQLITE_OK) {
+		fprintf(stderr, "db_lookup_tus() - %s\n", sqlite3_errmsg(db));
+		return result;
+	}
+
+	while((result = sqlite3_step(stmt)) == SQLITE_ROW) {
+		struct archive_member *tu = g_new0(struct archive_member, 1);
+
+		tu->tu_id = sqlite3_column_int64(stmt, 0);
+		tu->source = g_strdup((const char *) sqlite3_column_text(stmt, 1));
+		g_ptr_array_add(tus, tu);
+	}
+	sqlite3_finalize(stmt);
+
+	return result == SQLITE_DONE ? SQLITE_OK : result;
+}
+
+/////////////////////////////////
 // [Claude] 0.9.0 step 8.2 A TU's link symbols, as its object file's .symtab has them: defined, the symbols in the
 // TU's scope; undefined, the module-scope (undefined) symbols its code references: references in its own
 // functions' trees and its file-scope variables' initializers, and in the shared header functions those call,
-// transitively. A linked reference keeps its stub in op_b. Keys "name\tversion" (g_strdup) are added to the two
-// tables. SQLITE_OK or the error
+// transitively; not those it defines. A linked reference keeps its stub in op_b. Keys "name\tversion" (g_strdup)
+// are added to the two tables. SQLITE_OK or the error
 int db_lookup_tu_link_symbols(sqlite3 *db, long tu_id, GHashTable *defined, GHashTable *undefined) {
 
 	sqlite3_stmt	*stmt;
@@ -97,9 +126,19 @@ int db_lookup_tu_link_symbols(sqlite3 *db, long tu_id, GHashTable *defined, GHas
 		return result;
 	}
 
+	// [Claude] 0.9.0 6 a name the TU defines is not undefined: a shared header function's body refers to its stub
+	// (the same body for every TU), but in the TU's object the reference is to its own definition
 	sqlite3_bind_int64(stmt, 1, tu_id);
-	while((result = sqlite3_step(stmt)) == SQLITE_ROW)
-		g_hash_table_add(undefined, g_strdup_printf("%s\t%s", sqlite3_column_text(stmt, 0), sqlite3_column_text(stmt, 1)));
+	while((result = sqlite3_step(stmt)) == SQLITE_ROW) {
+		char	*key = g_strdup_printf("%s\t%s", sqlite3_column_text(stmt, 0), sqlite3_column_text(stmt, 1));
+
+		if(g_hash_table_contains(defined, key)) {
+			g_free(key);
+			continue;
+		}
+
+		g_hash_table_add(undefined, key);
+	}
 
 	sqlite3_finalize(stmt);
 

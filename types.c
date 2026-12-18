@@ -13,24 +13,27 @@
 // A record without a definition in the TU is incomplete; a defined record whose fields reach an incomplete
 // one is partial. Neither is upgraded later: record_completions relates them to complete records.
 //
-// type_id
+// [Claude] 0.9.0 5e.4 the rows, their signatures and the run-wide id caches are the store layer's (store/types.c)
+//
+// get_dtype_from_cxtype
 // ├── type_decompose
 // │   ├── type_decompose_link
 // │   ├── type_decompose_root ── builtin_get_root
 // │   ├── type_decompose_user_defined
 // │   │   ├── cxtype_resolve_user_defined_type ── resolve_user_defined_type
-// │   │   └── store_user_defined_type
+// │   │   └── user_defined_type_collect
 // │   │       ├── hash_user_defined_type ── user_defined_type_walk / type_walk
+// │   │       ├── user_defined_type_lookup
 // │   │       ├── resolve_type_cycle_info ── compute_type_dependencies ── user_defined_type_walk / type_walk
-// │   │       ├── db_lookup_user_defined_type
-// │   │       ├── user_defined_type_store_record ── record_is_partial, db_insert_record, field_store
-// │   │       ├── user_defined_type_store_typedef ── db_insert_typedef, typedef_store
-// │   │       ├── user_defined_type_store_enum ── type_decompose, db_insert_enum, enum_constant_store
-// │   │       └── tu_types_record ── db_insert_tu_type
-// │   └── type_decompose_function ── prototype_resolve_id ── get_dtype_from_cxtype, db_resolve_prototype
-// └── dtype_store ── db_resolve_type_derivative, db_resolve_derived_type
-// [Claude] signatures (type_signatures): user_defined_type_store_<kind> ── user_defined_type_get_signature, prototype_resolve_id ── prototype_get_signature,
-// dtype_store ── dtype_get_signature; each ── checksum_add_str / checksum_add_int, db_lookup_type_signature, db_insert_type_signature
+// │   │       ├── user_defined_type_collect_record ── user_defined_type_get_row, record_is_partial, record_store,
+// │   │       │   visit_field ── field_store
+// │   │       ├── user_defined_type_collect_typedef ── user_defined_type_get_row, typedef_store,
+// │   │       │   typedef_collect_chain ── type_decompose, dtype_resolve_id, typedef_set_chain
+// │   │       ├── user_defined_type_collect_enum ── type_decompose, user_defined_type_get_row, enum_store,
+// │   │       │   visit_enum_constant ── enum_constant_store
+// │   │       └── tu_types_record ── tu_type_store
+// │   └── type_decompose_function ── prototype_resolve_id ── get_dtype_from_cxtype, prototype_store
+// └── dtype_resolve_id ── derived_type_store
 // [Claude] 0.9.0 5d walks: type_walk ── type_walk_atomic / _pointer / _array / _vector / _function / _root,
 // type_walk_ref ── type_walk_ref_edges / _hash / _partial; user_defined_type_walk ── user_defined_type_walk_record /
 // _typedef / _enum
@@ -43,40 +46,6 @@
 #include<clang-c/Index.h>
 
 #include "collector.h"
-
-// root_types ids
-enum root_type {
-	RT_none		= 0,
-	RT_void		= 1,
-	RT_bool		= 2,
-	RT_char		= 4,
-	RT_schar	= 5,
-	RT_short	= 6,
-	RT_int		= 7,
-	RT_long		= 8,
-	RT_llong	= 9,
-	RT_int128	= 10,
-	RT_uchar	= 11,
-	RT_ushort	= 12,
-	RT_uint		= 13,
-	RT_ulong	= 14,
-	RT_ullong	= 15,
-	RT_float	= 16,
-	RT_double	= 17,
-	RT_ldouble	= 18,
-	RT_cfloat	= 19,
-	RT_cdouble	= 20,
-	RT_cldouble	= 21,
-	RT_typedef	= 22,
-	RT_struct	= 23,
-	RT_union	= 24,
-	RT_enum		= 25,
-	RT_function	= 26,
-	RT_uint128	= 31,
-	RT_float16	= 32,
-	RT_float128	= 33,
-	RT_bf16		= 34
-};
 
 // type_derivatives.qualifier_flags, and derived_types.qualifier_flags for the root
 enum derivative_flag {
@@ -100,12 +69,6 @@ enum record_flag {
 };
 
 #define MAX_LINKS	64
-
-// One chain link before it has an id
-struct link {
-	int		flags;
-	long		size;
-};
 
 // A type taken apart: root, the definition it names, the root's qualifiers, the chain outermost first
 struct dtype {
@@ -145,10 +108,7 @@ struct user_defined_type {
 };
 
 struct type_state {
-	// run-wide: ids are never removed
-	GHashTable	*dv_ids;	// "flags:size" -> type_derivatives.id
-	GHashTable	*dtype_ids;	// GBytes key -> derived_types.id
-	GHashTable	*proto_ids;	// GBytes dtype_list+variadic -> prototypes.id
+	// [Claude] 0.9.0 5e.4 the run-wide id caches are the store layer's (struct store)
 
 	// current TU
 	GHashTable	*named;		// "kind loc" -> struct user_defined_type
@@ -178,7 +138,7 @@ struct walk {
 };
 
 static int	type_decompose(struct collector *, CXType, struct dtype *);
-static long	dtype_store(struct collector *, struct dtype *, long);
+static long	dtype_resolve_id(struct collector *, struct dtype *, long);
 static void	type_walk(struct walk *, CXType);
 
 //////////////////////////////////////////////
@@ -195,9 +155,6 @@ void types_init(struct collector *coll) {
 
 	struct type_state *ts = g_new0(struct type_state, 1);
 
-	ts->dv_ids    = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	ts->dtype_ids = g_hash_table_new_full(g_bytes_hash, g_bytes_equal, (GDestroyNotify) g_bytes_unref, NULL);
-	ts->proto_ids = g_hash_table_new_full(g_bytes_hash, g_bytes_equal, (GDestroyNotify) g_bytes_unref, NULL);
 	ts->named     = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, user_defined_type_free);
 	ts->by_decl   = g_hash_table_new(g_direct_hash, g_direct_equal);
 	ts->stack     = g_ptr_array_new();
@@ -206,8 +163,8 @@ void types_init(struct collector *coll) {
 }
 
 /////////////////////////////////
-// End of a TU: its named types go; after a rollback the run-wide ids are stale too
-void types_tu_finish(struct collector *coll, int rolled_back) {
+// End of a TU: its named types go ([Claude] 0.9.0 5e.4 the run-wide ids after a rollback: store_tu_finish)
+void types_tu_finish(struct collector *coll) {
 
 	struct type_state *ts = coll->types;
 
@@ -216,12 +173,6 @@ void types_tu_finish(struct collector *coll, int rolled_back) {
 	g_ptr_array_set_size(ts->stack, 0);
 	ts->next_index = 0;
 	ts->next_scc   = 0;
-
-	if(rolled_back) {
-		g_hash_table_remove_all(ts->dv_ids);
-		g_hash_table_remove_all(ts->dtype_ids);
-		g_hash_table_remove_all(ts->proto_ids);
-	}
 }
 
 /////////////////////////////////
@@ -229,9 +180,6 @@ void types_free(struct collector *coll) {
 
 	struct type_state *ts = coll->types;
 
-	g_hash_table_destroy(ts->dv_ids);
-	g_hash_table_destroy(ts->dtype_ids);
-	g_hash_table_destroy(ts->proto_ids);
 	g_hash_table_destroy(ts->by_decl);
 	g_hash_table_destroy(ts->named);
 	g_ptr_array_free(ts->stack, TRUE);
@@ -410,21 +358,6 @@ static struct user_defined_type * cxtype_resolve_user_defined_type(struct collec
 		default:
 			return NULL;
 	}
-}
-
-/////////////////////////////////
-// Content hashes and signatures: strings go in with their NUL, numbers as decimal strings ([Claude] 0.9.0 5d one
-// pair for both, was hash_add_* and signature_add_*)
-static void checksum_add_str(GChecksum *ck, const char *str) {
-
-	g_checksum_update(ck, (const guchar *) str, strlen(str) + 1);
-}
-
-static void checksum_add_int(GChecksum *ck, long value) {
-
-	char buf[32];
-	snprintf(buf, sizeof(buf), "%ld", value);
-	checksum_add_str(ck, buf);
 }
 
 static void compute_type_dependencies(struct walk *, struct user_defined_type *);
@@ -885,7 +818,7 @@ struct field_ctx {
 };
 
 /////////////////////////////////
-static enum CXVisitorResult field_store(CXCursor field, CXClientData data) {
+static enum CXVisitorResult visit_field(CXCursor field, CXClientData data) {		// [Claude] 0.9.0 5e.4 was field_store
 
 	struct field_ctx	*fc = data;
 	long			offset = clang_Cursor_getOffsetOfField(field);
@@ -901,7 +834,7 @@ static enum CXVisitorResult field_store(CXCursor field, CXClientData data) {
 
 	char *name = cxstring_take(clang_getCursorSpelling(field));
 
-	db_insert_field(fc->coll, fc->rec->id, fc->idx++, (flags & RF_anonymous) ? "" : name,
+	field_store(fc->coll, fc->rec->id, fc->idx++, (flags & RF_anonymous) ? "" : name,
 		flags, offset, clang_Cursor_isBitField(field) ? clang_getFieldDeclBitWidth(field) : -1,
 		get_dtype_from_cxtype(fc->coll, clang_getCursorType(field)));
 	g_free(name);
@@ -910,13 +843,13 @@ static enum CXVisitorResult field_store(CXCursor field, CXClientData data) {
 }
 
 /////////////////////////////////
-static enum CXChildVisitResult enum_constant_store(CXCursor cursor, CXCursor parent, CXClientData data) {
+static enum CXChildVisitResult visit_enum_constant(CXCursor cursor, CXCursor parent, CXClientData data) {	// [Claude] 0.9.0 5e.4 was enum_constant_store
 
 	struct field_ctx *fc = data;
 
 	if(clang_getCursorKind(cursor) == CXCursor_EnumConstantDecl) {
 		char *name = cxstring_take(clang_getCursorSpelling(cursor));
-		db_insert_enum_constant(fc->coll, fc->rec->id, name, clang_getEnumConstantDeclValue(cursor));
+		enum_constant_store(fc->coll, fc->rec->id, name, clang_getEnumConstantDeclValue(cursor));
 		g_free(name);
 	}
 
@@ -925,7 +858,8 @@ static enum CXChildVisitResult enum_constant_store(CXCursor cursor, CXCursor par
 
 /////////////////////////////////
 // A typedef's chain and canonical type: unwind one typedef layer at a time, keeping the outer links
-static void typedef_store(struct collector *coll, struct user_defined_type *udt) {
+// [Claude] 0.9.0 5e.4 was typedef_store; stored by typedef_set_chain
+static void typedef_collect_chain(struct collector *coll, struct user_defined_type *udt) {
 
 	CXType		underlying = clang_getTypedefDeclUnderlyingType(udt->decl);
 	long		resolved   = get_dtype_from_cxtype(coll, clang_getCanonicalType(underlying));
@@ -938,7 +872,7 @@ static void typedef_store(struct collector *coll, struct user_defined_type *udt)
 	}
 
 	while(dtype.root == RT_typedef) {
-		uint32_t step = dtype_store(coll, &dtype, resolved);
+		uint32_t step = dtype_resolve_id(coll, &dtype, resolved);
 		g_array_append_val(chain, step);
 
 		struct dtype inner;
@@ -960,8 +894,8 @@ static void typedef_store(struct collector *coll, struct user_defined_type *udt)
 		dtype = inner;
 	}
 
-	long canonical = dtype_store(coll, &dtype, resolved);
-	db_set_typedef(coll, udt->id, chain->data, chain->len * sizeof(uint32_t), canonical);
+	long canonical = dtype_resolve_id(coll, &dtype, resolved);
+	typedef_set_chain(coll, udt->id, (const uint32_t *) chain->data, chain->len, canonical);
 	g_array_free(chain, TRUE);
 }
 
@@ -982,20 +916,6 @@ static int root_of_user_defined_type(struct user_defined_type *udt) {
 }
 
 /////////////////////////////////
-// [Claude] A new typedef, record or enum row's signature: kind, content hash ([Claude] 0.9.0 step 6.2: no location,
-// as the row). Stored before the row's content, which may refer back to it
-static void user_defined_type_get_signature(struct collector *coll, struct user_defined_type *udt) {
-
-	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
-
-	checksum_add_str(ck, "N");
-	checksum_add_int(ck, root_of_user_defined_type(udt));
-	g_checksum_update(ck, udt->hash, sizeof(udt->hash));
-
-	db_insert_type_signature(coll, root_of_user_defined_type(udt), udt->id, signature_finish(ck));
-}
-
-/////////////////////////////////
 // The TU saw this row: a shared row may hold another TU's choice among equivalent types (same name and
 // hash, written elsewhere), and tu_types says which one this TU used. Returns the row id
 static long tu_types_record(struct collector *coll, struct user_defined_type *udt) {
@@ -1003,73 +923,92 @@ static long tu_types_record(struct collector *coll, struct user_defined_type *ud
 	if(udt->id == NONE)
 		return NONE;
 
-	db_insert_tu_type(coll, root_of_user_defined_type(udt), udt->id);
+	tu_type_store(coll, root_of_user_defined_type(udt), udt->id);		// [Claude] 0.9.0 5e.4
 
 	return udt->id;
 }
 
 /////////////////////////////////
+// [Claude] 0.9.0 5e.4 A user-defined type's row for the store layer: its root, label, location and content hash
+static struct type_row user_defined_type_get_row(struct user_defined_type *udt, const char *label) {
+
+	struct type_row row = {
+		.root		= root_of_user_defined_type(udt),
+		.label		= label,
+		.file_id	= udt->file_id,
+		.line		= udt->line,
+		.col		= udt->col,
+		.hash		= udt->hash,
+		.hash_len	= sizeof(udt->hash)
+	};
+
+	return row;
+}
+
+/////////////////////////////////
 // [Claude] 0.9.0 5d A new record's row (label: its name, "" when untagged), then its fields when it is complete
-static void user_defined_type_store_record(struct collector *coll, struct user_defined_type *udt, const char *label) {
+// [Claude] 0.9.0 5e.4 was user_defined_type_store_record; stored by record_store
+static void user_defined_type_collect_record(struct collector *coll, struct user_defined_type *udt, const char *label) {
 
 	CXType			type = clang_getCursorType(udt->decl);
 	long			size = clang_Type_getSizeOf(type);
 	struct field_ctx	fc = { .coll = coll, .rec = udt };
+	struct type_row		row = user_defined_type_get_row(udt, label);
 	int			flags = (clang_getCursorKind(udt->decl) == CXCursor_UnionDecl ? RF_union : 0) |
 					(decl_is_untagged(udt->decl) ? RF_anonymous : 0) |
 					(record_is_typedef_named(udt->decl) ? RF_typedef : 0) |
 					(udt->self_ref ? RF_cyclic : 0) |
 					(size < 0 ? RF_incomplete : (record_is_partial(coll, udt) ? RF_partial : 0));
 
-	udt->id = db_insert_record(coll, label, udt->file_id, udt->line, udt->col, udt->hash, sizeof(udt->hash), flags, size);
-	if(udt->id != NONE)
-		user_defined_type_get_signature(coll, udt);		// [Claude]
-
+	udt->id = record_store(coll, &row, flags, size);
 	if(udt->id != NONE && size >= 0)
-		clang_Type_visitFields(type, field_store, &fc);
+		clang_Type_visitFields(type, visit_field, &fc);
 
 }
 
 /////////////////////////////////
 // [Claude] 0.9.0 5d A new typedef's row (label: its name), then its target
-static void user_defined_type_store_typedef(struct collector *coll, struct user_defined_type *udt, const char *label) {
+// [Claude] 0.9.0 5e.4 was user_defined_type_store_typedef; stored by typedef_store
+static void user_defined_type_collect_typedef(struct collector *coll, struct user_defined_type *udt, const char *label) {
 
-	udt->id = db_insert_typedef(coll, label, udt->file_id, udt->line, udt->col, udt->hash, sizeof(udt->hash));
+	struct type_row row = user_defined_type_get_row(udt, label);
+
+	udt->id = typedef_store(coll, &row);
 	if(udt->id == NONE)
 		return;
 
-	user_defined_type_get_signature(coll, udt);		// [Claude]
-	typedef_store(coll, udt);
+	typedef_collect_chain(coll, udt);
 }
 
 /////////////////////////////////
 // [Claude] 0.9.0 5d A new enum's row (label: its name, "" when untagged) with its base's root, then its constants
-static void user_defined_type_store_enum(struct collector *coll, struct user_defined_type *udt, const char *label) {
+// [Claude] 0.9.0 5e.4 was user_defined_type_store_enum; stored by enum_store
+static void user_defined_type_collect_enum(struct collector *coll, struct user_defined_type *udt, const char *label) {
 
 	struct field_ctx	fc = { .coll = coll, .rec = udt };
 	CXType			integer = clang_getCanonicalType(clang_getEnumDeclIntegerType(udt->decl));
 	struct dtype		base;
 	int			root = type_decompose(coll, integer, &base) ? RT_int : base.root;
+	struct type_row		row = user_defined_type_get_row(udt, label);
 
-	udt->id = db_insert_enum(coll, label, udt->file_id, udt->line, udt->col, udt->hash, sizeof(udt->hash), root);
+	udt->id = enum_store(coll, &row, root);
 	if(udt->id == NONE)
 		return;
 
-	user_defined_type_get_signature(coll, udt);		// [Claude]
-	clang_visitChildren(udt->decl, enum_constant_store, &fc);
+	clang_visitChildren(udt->decl, visit_enum_constant, &fc);
 }
 
 /////////////////////////////////
 // A named type's row, and its content when the row is new; returns its id ([Claude] 0.9.0 5d a switch: every kind
 // has its function)
-static long store_user_defined_type(struct collector *coll, struct user_defined_type *udt) {
+static long user_defined_type_collect(struct collector *coll, struct user_defined_type *udt) {
 
 	if(udt->id != NONE)
 		return udt->id;
 
 	hash_user_defined_type(coll, udt);
 
-	udt->id = db_lookup_user_defined_type(coll, udt->kind, udt->hash, sizeof(udt->hash));	// [Claude] 0.9.0 step 6.2 by content
+	udt->id = user_defined_type_lookup(coll, udt->kind, udt->hash, sizeof(udt->hash));	// [Claude] 0.9.0 step 6.2 by content
 	if(udt->id != NONE)
 		return tu_types_record(coll, udt);
 
@@ -1080,15 +1019,15 @@ static long store_user_defined_type(struct collector *coll, struct user_defined_
 
 	switch(udt->kind) {
 		case UDT_record:
-			user_defined_type_store_record(coll, udt, label);
+			user_defined_type_collect_record(coll, udt, label);
 			break;
 
 		case UDT_typedef:
-			user_defined_type_store_typedef(coll, udt, label);
+			user_defined_type_collect_typedef(coll, udt, label);
 			break;
 
 		case UDT_enum:
-			user_defined_type_store_enum(coll, udt, label);
+			user_defined_type_collect_enum(coll, udt, label);
 			break;
 	}
 
@@ -1098,24 +1037,9 @@ static long store_user_defined_type(struct collector *coll, struct user_defined_
 }
 
 /////////////////////////////////
-// [Claude] A new prototype row's signature: is_variadic, then the signature of each type of its dtype_list
-static void prototype_get_signature(struct collector *coll, long proto, const uint32_t *list, int n, int variadic) {
-
-	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
-
-	checksum_add_str(ck, "P");
-	checksum_add_int(ck, variadic);
-	for(int i = 0; i < n; i++)
-		checksum_add_int(ck, list[i] ? db_lookup_type_signature(coll, 0, list[i]) : 0);
-
-	db_insert_type_signature(coll, RT_function, proto, signature_finish(ck));
-}
-
-/////////////////////////////////
 // A function type's prototype row: dtype_list is the return type, then the parameters
 static long prototype_resolve_id(struct collector *coll, CXType type) {
 
-	struct type_state	*ts = coll->types;
 	int			n = clang_getNumArgTypes(type);
 	int			variadic = clang_isFunctionTypeVariadic(type) ? 1 : 0;
 	GArray			*list = g_array_new(FALSE, FALSE, sizeof(uint32_t));
@@ -1131,29 +1055,9 @@ static long prototype_resolve_id(struct collector *coll, CXType type) {
 		g_array_append_val(list, id);
 	}
 
-	gsize	len = list->len * sizeof(uint32_t);
-	guint8	*key = g_malloc(len + 1);
+	// [Claude] 0.9.0 5e.4 stored (and cached) by prototype_store, store/types.c
+	long proto = prototype_store(coll, (const uint32_t *) list->data, list->len, variadic);
 
-	memcpy(key, list->data, len);
-	key[len] = variadic;
-
-	GBytes		*bkey = g_bytes_new_take(key, len + 1);
-	gpointer	value;
-	long		proto = NONE;
-
-	if(g_hash_table_lookup_extended(ts->proto_ids, bkey, NULL, &value)) {
-		proto = GPOINTER_TO_SIZE(value);
-		g_bytes_unref(bkey);
-	}
-	else {
-		proto = db_resolve_prototype(coll, (const uint32_t *) list->data, list->len, variadic);
-		if(proto != NONE) {
-			g_hash_table_insert(ts->proto_ids, bkey, GSIZE_TO_POINTER(proto));
-			prototype_get_signature(coll, proto, (const uint32_t *) list->data, list->len, variadic);	// [Claude]
-		}
-		else
-			g_bytes_unref(bkey);
-	}
 	g_array_free(list, TRUE);
 
 	return proto == NONE ? 0 : proto;
@@ -1206,7 +1110,7 @@ static int type_decompose_user_defined(struct collector *coll, CXType type, int 
 	dtype->root   = root_of_user_defined_type(udt);
 	dtype->quals  = quals;
 	dtype->base   = type;
-	dtype->def_id = store_user_defined_type(coll, udt);
+	dtype->def_id = user_defined_type_collect(coll, udt);
 
 	return dtype->def_id == NONE ? -1 : 0;
 }
@@ -1247,7 +1151,7 @@ static int type_decompose_root(CXType *type, int quals, struct dtype *dtype) {
 
 /////////////////////////////////
 // Take a clang type apart: chain links outermost first, then the root with its qualifiers and definition.
-// The root's definition is stored here; the chain is stored by dtype_store. Non-zero when unsupported
+// The root's definition is stored here; the chain is stored by dtype_resolve_id. Non-zero when unsupported
 // ([Claude] 0.9.0 5d a switch: links and roots have their functions)
 static int type_decompose(struct collector *coll, CXType type, struct dtype *dtype) {
 
@@ -1310,85 +1214,11 @@ static int type_decompose(struct collector *coll, CXType type, struct dtype *dty
 }
 
 /////////////////////////////////
-static long dtype_lookup_id(struct collector *coll, struct link *link) {
+// The derived_types row of a taken-apart type; resolved is the fully resolved type's id, 0 for this row itself.
+// [Claude] 0.9.0 5e.4 was dtype_store: stored (and cached) by derived_type_store, store/types.c
+static long dtype_resolve_id(struct collector *coll, struct dtype *dtype, long resolved) {
 
-	struct type_state	*ts = coll->types;
-	char			*key = g_strdup_printf("%d:%ld", link->flags, link->size);
-	gpointer		value;
-
-	if(g_hash_table_lookup_extended(ts->dv_ids, key, NULL, &value)) {
-		g_free(key);
-		return GPOINTER_TO_SIZE(value);
-	}
-
-	long id = db_resolve_type_derivative(coll, link->flags, link->size);
-	if(id != NONE)
-		g_hash_table_insert(ts->dv_ids, key, GSIZE_TO_POINTER(id));
-	else
-		g_free(key);
-
-	return id;
-}
-
-/////////////////////////////////
-// [Claude] A new derived_types row's signature: root, the root's qualifiers, the signature of the definition the
-// root names (0 for none), then each chain link's qualifier_flags and size_array
-static void dtype_get_signature(struct collector *coll, long id, struct dtype *dtype) {
-
-	GChecksum *ck = g_checksum_new(G_CHECKSUM_SHA1);
-
-	checksum_add_str(ck, "D");
-	checksum_add_int(ck, dtype->root);
-	checksum_add_int(ck, dtype->quals);
-	checksum_add_int(ck, dtype->def_id ? db_lookup_type_signature(coll, dtype->root, dtype->def_id) : 0);
-	for(int i = 0; i < dtype->n; i++) {
-		checksum_add_int(ck, dtype->links[i].flags);
-		checksum_add_int(ck, dtype->links[i].size);
-	}
-
-	db_insert_type_signature(coll, 0, id, signature_finish(ck));
-}
-
-/////////////////////////////////
-// The derived_types row of a taken-apart type; resolved is the fully resolved type's id, 0 for this row itself
-static long dtype_store(struct collector *coll, struct dtype *dtype, long resolved) {
-
-	struct type_state	*ts = coll->types;
-	uint32_t		chain[MAX_LINKS];
-
-	for(int i = 0; i < dtype->n; i++) {
-		long id = dtype_lookup_id(coll, &dtype->links[i]);
-		if(id == NONE)
-			return 0;
-
-		chain[i] = id;
-	}
-
-	// root, definition, qualifiers, chain
-	gsize	len = 3 * sizeof(int64_t) + dtype->n * sizeof(uint32_t);
-	guint8	*key = g_malloc(len);
-	int64_t	head[3] = { dtype->root, dtype->def_id, dtype->quals };
-
-	memcpy(key, head, sizeof(head));
-	memcpy(key + sizeof(head), chain, dtype->n * sizeof(uint32_t));
-
-	GBytes		*bkey = g_bytes_new_take(key, len);
-	gpointer	value;
-
-	if(g_hash_table_lookup_extended(ts->dtype_ids, bkey, NULL, &value)) {
-		g_bytes_unref(bkey);
-		return GPOINTER_TO_SIZE(value);
-	}
-
-	long id = db_resolve_derived_type(coll, dtype->root, dtype->def_id, dtype->quals, chain, dtype->n * sizeof(uint32_t), resolved);
-	if(id != NONE) {
-		g_hash_table_insert(ts->dtype_ids, bkey, GSIZE_TO_POINTER(id));
-		dtype_get_signature(coll, id, dtype);		// [Claude]
-		return id;
-	}
-	g_bytes_unref(bkey);
-
-	return 0;
+	return derived_type_store(coll, dtype->root, dtype->def_id, dtype->quals, dtype->links, dtype->n, resolved);
 }
 
 /////////////////////////////////
@@ -1402,17 +1232,17 @@ long get_dtype_from_cxtype(struct collector *coll, CXType type) {
 
 	// the fully resolved type: this one, when nothing in it is a typedef
 	if(type_decompose(coll, clang_getCanonicalType(type), &canon))
-		return dtype_store(coll, &dtype, 0);
+		return dtype_resolve_id(coll, &dtype, 0);
 
 	int same = canon.root == dtype.root && canon.def_id == dtype.def_id && canon.quals == dtype.quals && canon.n == dtype.n &&
 		   memcmp(canon.links, dtype.links, dtype.n * sizeof(struct link)) == 0;
 
 	if(same)
-		return dtype_store(coll, &dtype, 0);
+		return dtype_resolve_id(coll, &dtype, 0);
 
-	long resolved = dtype_store(coll, &canon, 0);
+	long resolved = dtype_resolve_id(coll, &canon, 0);
 
-	return dtype_store(coll, &dtype, resolved);
+	return dtype_resolve_id(coll, &dtype, resolved);
 }
 
 /////////////////////////////////

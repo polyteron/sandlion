@@ -1,0 +1,6 @@
+SANDLION_DIR=/home/ikonict/apps/sandlion
+LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config
+BUILD_DIR=/data/build/source/systemd-262.2/build
+ROOT=/data/build/source/systemd-262.2
+SPEC=/data/build/source/systemd-262.2/barebear.json
+TG=build/src/basic/libbasic.a
