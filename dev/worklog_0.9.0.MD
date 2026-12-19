@@ -998,6 +998,91 @@ stay element nodes.
                                                                      [OPEN]
 6a exports: next (version scripts in the TG list, binutils 2.44 rules).
 
+6c DYNAMIC RELOCATIONS (findings; nothing implemented)
+    Sources: binutils 2.44-3 bfd/elf64-x86-64.c (elf_x86_64_scan_relocs
+    2112, elf_x86_64_finish_dynamic_symbol 4657), bfd/elfxx-x86.c
+    (_bfd_x86_elf_allocate_dynrelocs ~110). Checked against the built
+    libsystemd-shared-262.so (readelf -rW) and the objects of its four
+    archives (readelf -rW, .rela.debug* left out).
+    - Shared library (-fPIC, -z now, symbols in .dynsym not protected):
+        object PLT32 only              -> one JUMP_SLOT    3899 symbols
+        object REX_GOTPCRELX           -> one GLOB_DAT      833
+        PLT32 and REX_GOTPCRELX        -> one GLOB_DAT only  38
+          (.plt.got entry: plt.offset dropped when both counts are set
+          and no pointer equality, elfxx-x86.c ~110; .plt.got holds 39 =
+          38 + crtbeginS's __cxa_finalize)
+        R_X86_64_64 in a kept section  -> one R_X86_64_64 per slot
+          (957 relocations, 219 symbols; scan_relocs 2483: for a shared
+          library it goes straight to NEED_DYNAMIC_RELOCATION_P)
+        64 with PLT32 / with GOTPCRELX -> both kinds        24 / 13
+      Totals agree: JUMP_SLOT 3924 = 3899 + 24 + 1, GLOB_DAT 888 =
+      833 + 38 + 13 + 4. Defined (exported) and undefined symbols follow
+      the same rules: 3521 of the JUMP_SLOTs name the library's own
+      exports (calls between its own TUs are interposable).    [VERIFIED]
+    - No dynamic relocation: symbols not in .dynsym (35 PC32 against
+      LOCAL __sd_dlopen_anchor_*, 34 TLSGD against non-dynamic TLS
+      variables -> 34 DTPMOD64 with no symbol, __popcountdi2 and
+      pthread_atfork LOCAL from libgcc/libc_nonshared); PROTECTED
+      __start_/__stop_SYSTEMD_BUS_ERROR_MAP/OPTIONS (GOTPCRELX relaxed).
+                                                               [VERIFIED]
+    - bus_common_errors / bus_standard_errors: their only R_X86_64_64
+      references are the header statics bus_*_errors_copy_N, each in its
+      own .data.rel.ro section, SHF_GNU_RETAIN not set; --gc-sections
+      drops them, so no dynamic relocation. Bears on the deferred header
+      statics item: GCC emits them (used), ld removes them.    [VERIFIED]
+    - 5 relocations come from no systemd object: GLOB_DAT
+      _ITM_deregisterTMCloneTable, _ITM_registerTMCloneTable,
+      __cxa_finalize, __gmon_start__ (crtbeginS.o/crti.o), JUMP_SLOT
+      __register_atfork (libc_nonshared.a via pthread_atfork). Sandlion
+      has no objects for the toolchain's startup files.            [OPEN]
+    - Method (whole build tree): every PIE executable (182) and
+      libsystemd-shared-262.so relinked here from the spec's link lines
+      (Ubuntu ld 2.42) with -Wl,-t and --print-gc-sections. Each relink's
+      dynamic relocations equal the built binary's, symbol by symbol and
+      type by type. libshared.sym was not in the tree; SD_SHARED
+      { global: *; }; reproduced the built library's .dynsym and
+      relocations exactly. Object relocations counted only in loaded
+      inputs (thin archive members by path) and sections ld kept,
+      .debug* left out.
+    - Object relocation GCC wrote, by code model (spec flags: PIC =
+      -fPIC, PIE = compiler default), kept, against symbols that end up
+      with a dynamic relocation:
+        call to a FUNC                  PLT32           both
+        FUNC address in code            REX_GOTPCRELX   both
+        OBJECT access in code           REX_GOTPCRELX   PIC
+                                        PC32            PIE
+        address stored in data          R_X86_64_64     both
+      No PC32 against a FUNC anywhere: no canonical PLT.    [VERIFIED]
+    - Dynamic relocation per symbol, the same in the library and the
+      executables (symbol in .dynsym, not resolved inside the output):
+        GOT reference (REX_GOTPCRELX), with or without PLT32
+                                        -> one GLOB_DAT, no JUMP_SLOT
+        PLT32 only                      -> one JUMP_SLOT
+        each kept R_X86_64_64           -> one R_X86_64_64 (723 symbols,
+                                           counts equal per symbol)
+      Executable only: PC32 to a library OBJECT -> one COPY; the symbol
+      becomes defined in the executable. The COPY names the library's
+      strong definition when the referenced name is its weak alias
+      (environ -> __environ, program_invocation_short_name ->
+      __progname, program_invocation_name -> __progname_full, daylight
+      -> __daylight; elfxx-x86.c 3498 takes the weakdef's value,
+      elflink.c 5619 makes the weakdef dynamic). A GOT reference to a
+      copied symbol still gets a GLOB_DAT (3 cases, plus 1 on the weak
+      alias name).
+      None: defined in the executable (__start_/__stop_SYSTEMD_OPTIONS),
+      PROTECTED in the library (GOTPCRELX relaxed), not in .dynsym. TLS
+      in executables is local (TLSGD/TPOFF32, relaxed).      [VERIFIED]
+    - Toolchain relocations, in every executable: GLOB_DAT
+      __libc_start_main (Scrt1.o), __cxa_finalize, _ITM_*,
+      __gmon_start__ (crtbeginS.o/crti.o); JUMP_SLOT __register_atfork in
+      the 11 .standalone executables (libc_nonshared.a).           [OPEN]
+    - Which AST context GCC turns into which object relocation (callee
+      func_ref -> PLT32, other func_ref -> GOTPCRELX, var_ref in code ->
+      by code model, initializer -> R_X86_64_64) is not checked against
+      Sandlion's trees yet.                                        [OPEN]
+    - Exported or imported TLS (DTPMOD64/DTPOFF64 with a symbol): none in
+      this library, not checked.                                   [OPEN]
+
 ------------------------------------------------------------------------------
 9. OPEN
 ------------------------------------------------------------------------------
