@@ -985,3 +985,25 @@ CREATE TABLE "cfg_edges" (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX "cfg_edges_function" ON "cfg_edges" (function_id);
 CREATE INDEX "cfg_edges_dest" ON "cfg_edges" (dest_id);
+
+----------------------------------------
+DROP TABLE IF EXISTS "dynamic_bindings";
+----------------------------------------
+-- [Claude] 0.9.0 6b an import of the dynamic scope (symbol_id) bound at link time to the shared library that
+-- provides it, as ld binds it: the first of the TG's needed libraries (tg_needed, by needed_seq) whose dynamic
+-- scope exports the name; provider_symbol_id is that export's symbols row in the library's own database. The
+-- import's version is the export's
+CREATE TABLE "dynamic_bindings" (
+	symbol_id		INTEGER PRIMARY KEY REFERENCES symbols(id),
+	needed_seq		INTEGER NOT NULL,
+	provider_symbol_id	INTEGER NOT NULL
+) STRICT;
+
+----------------------------------------
+DROP TABLE IF EXISTS "unreachable_blocks";
+----------------------------------------
+-- [Claude] 0.9.0 6 blocks no path from their function's entry block reaches (code after a return, break or goto
+-- that the compiler generates no code for); the source is kept, the block is listed here
+CREATE TABLE "unreachable_blocks" (
+	block_id	INTEGER PRIMARY KEY REFERENCES basic_blocks(id)
+) STRICT;

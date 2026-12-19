@@ -311,6 +311,53 @@ else
 	head -30 "$OUT/unpulled.in_output" | sed 's/^/    /'
 fi
 
+# [Claude] 0.9.0 6a 4 the dynamic link: what the output's dynamic symbol table (nm -D, from the binary the linker
+# built) exports and imports, against Sandlion's dynamic scope (e_scope_type 1): an export has the definition
+# (p_entity_id), an import none. Versions as nm prints them: name@@NODE (default) or name@NODE
+if [ -f "$OUTPUT" ]; then
+	echo
+	echo "== 4 dynamic: the output's dynamic symbol table against Sandlion's dynamic scope"
+	# exports: global definitions, without the version nodes' own absolute symbols (A)
+	nm -D --defined-only --with-symbol-versions "$OUTPUT" 2> /dev/null \
+		| awk '$2 != "A" && $2 ~ /[A-Z]/ { print $3 }' | sort -u > "$OUT/output.dyn.D"
+	sqlite3 "$(db_of "$TG")" "SELECT s.name || CASE WHEN s.version = '' THEN '' ELSE '@@' || s.version END
+		FROM symbols s JOIN scopes sc ON sc.id = s.scope_id
+		WHERE sc.e_scope_type = 1 AND s.p_entity_id IS NOT NULL;" | sort -u > "$OUT/sandlion.dyn.D"
+	comm -23 "$OUT/output.dyn.D" "$OUT/sandlion.dyn.D" > "$OUT/only_output.dyn.D"
+	comm -13 "$OUT/output.dyn.D" "$OUT/sandlion.dyn.D" > "$OUT/only_sandlion.dyn.D"
+	echo "exports: $(wc -l < "$OUT/output.dyn.D") in the output, $(wc -l < "$OUT/sandlion.dyn.D") by Sandlion"
+	echo "  exported by the output, not by Sandlion (expect 0): $(wc -l < "$OUT/only_output.dyn.D")"
+	head -30 "$OUT/only_output.dyn.D" | sed 's/^/    /'
+	echo "  exported by Sandlion, not by the output (expect 0): $(wc -l < "$OUT/only_sandlion.dyn.D")"
+	head -30 "$OUT/only_sandlion.dyn.D" | sed 's/^/    /'
+
+	# imports, by name (the version a reference binds to comes with 6b's binding against DT_NEEDED)
+	nm -D --undefined-only "$OUTPUT" 2> /dev/null | awk '{ print $NF }' | sed 's/@.*//' | sort -u > "$OUT/output.dyn.U"
+	sqlite3 "$(db_of "$TG")" "SELECT s.name FROM symbols s JOIN scopes sc ON sc.id = s.scope_id
+		WHERE sc.e_scope_type = 1 AND s.p_entity_id IS NULL;" | sort -u > "$OUT/sandlion.dyn.U"
+	comm -23 "$OUT/output.dyn.U" "$OUT/sandlion.dyn.U" > "$OUT/only_output.dyn.U"
+	comm -12 "$OUT/only_output.dyn.U" "$OUT/objects.U" > "$OUT/only_output.dyn.U.rest"
+	comm -13 "$OUT/output.dyn.U" "$OUT/sandlion.dyn.U" > "$OUT/only_sandlion.dyn.U"
+	echo "imports: $(wc -l < "$OUT/output.dyn.U") in the output, $(wc -l < "$OUT/sandlion.dyn.U") by Sandlion"
+	echo "  imported by the output, not by Sandlion (expect only calls the compiler adds):" \
+		"$(wc -l < "$OUT/only_output.dyn.U.rest") (+ $(( $(wc -l < "$OUT/only_output.dyn.U") - $(wc -l < "$OUT/only_output.dyn.U.rest") ))" \
+		"from inputs outside the build)"
+	head -30 "$OUT/only_output.dyn.U.rest" | sed 's/^/    /'
+	# [Claude] Sandlion's imports the output lacks, by cause, from the binaries: a name the output defines itself
+	# (.symtab: the linker's __start_/__stop_, a definition from an input outside the build such as
+	# libc_nonshared.a), a name no object references (a library call the compiler replaced or inlined), the rest
+	comm -12 "$OUT/only_sandlion.dyn.U" "$OUT/output.D.all" > "$OUT/only_sandlion.dyn.U.defined"
+	comm -23 "$OUT/only_sandlion.dyn.U" "$OUT/output.D.all" | comm -23 - "$OUT/objects.U" > "$OUT/only_sandlion.dyn.U.dropped"
+	comm -23 "$OUT/only_sandlion.dyn.U" "$OUT/output.D.all" | comm -12 - "$OUT/objects.U" > "$OUT/only_sandlion.dyn.U.rest"
+	echo "  imported by Sandlion, not by the output: $(wc -l < "$OUT/only_sandlion.dyn.U")"
+	echo "    the output defines them itself (linker-defined, inputs outside the build): $(wc -l < "$OUT/only_sandlion.dyn.U.defined")"
+	sed 's/^/      /' "$OUT/only_sandlion.dyn.U.defined" | head -20
+	echo "    no object references them (calls the compiler replaced or inlined): $(wc -l < "$OUT/only_sandlion.dyn.U.dropped")"
+	sed 's/^/      /' "$OUT/only_sandlion.dyn.U.dropped" | head -20
+	echo "    the rest (expect 0): $(wc -l < "$OUT/only_sandlion.dyn.U.rest")"
+	sed 's/^/      /' "$OUT/only_sandlion.dyn.U.rest" | head -30
+fi
+
 # diagnostic: the TG database's builtin rows (FN_BUILTIN): compiler builtins only, no library function (strlen,
 # malloc) should be among them
 echo

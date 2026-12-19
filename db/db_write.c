@@ -59,6 +59,8 @@ int db_prepare(sqlite3 *db, struct db_statements *sql) {
 		"VALUES (?,?,?,?,?,?);");
 	result |= db_prepare_statement(db, &sql->edge_insert,
 		"INSERT OR IGNORE INTO \"cfg_edges\" (function_id, flags, origin_id, dest_id) VALUES (?,?,?,?);");
+	result |= db_prepare_statement(db, &sql->unreachable_insert,					// [Claude] 0.9.0 6
+		"INSERT INTO \"unreachable_blocks\" (block_id) VALUES (?);");
 	// [Claude] 0.9.0 entities
 	result |= db_prepare_statement(db, &sql->body_find,
 		"SELECT function_id FROM \"function_bodies\" WHERE hash = ?;");
@@ -414,13 +416,15 @@ int db_delete_tu(sqlite3 *db, long tu_id) {
 	text = g_strdup_printf(
 		"DELETE FROM \"tu_types\" WHERE tu_id = %ld;"							// [Claude] 0.9.0
 		"DELETE FROM \"cfg_edges\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
+		"DELETE FROM \"unreachable_blocks\" WHERE block_id IN (SELECT b.id FROM \"basic_blocks\" b"		// [Claude] 0.9.0 6
+		"  JOIN \"functions\" f ON f.id = b.function_id WHERE f.tu_id = %ld);"
 		"DELETE FROM \"basic_blocks\" WHERE function_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"
 		"DELETE FROM \"func_params\" WHERE func_id IN (SELECT id FROM \"functions\" WHERE tu_id = %ld);"	// [Claude] 0.9.0
 		"DELETE FROM \"functions\" WHERE tu_id = %ld;"
 		"DELETE FROM \"scopes\" WHERE e_scope_type = 3 AND bind_id = %ld;"				// [Claude] 0.9.0
 		"DELETE FROM \"tu_files\" WHERE tu_id = %ld;"
 		"DELETE FROM \"translation_units\" WHERE id = %ld;",
-		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);
+		tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id, tu_id);		// [Claude] 0.9.0 6 one more: unreachable_blocks
 	// [Claude] 0.9.0 skipped ranges, macro uses and the unused-macro collection are in holding (holding/db/sql_macros.c)
 
 	result = db_exec(db, text);
@@ -536,6 +540,12 @@ long db_insert_function(struct collector *coll, struct function_data *fd, long s
 		db_bind_id(stmt, 6, base, block->last_node);
 		errors += db_step_done(db, stmt, "a block");
 		block_ids[i] = sqlite3_last_insert_rowid(db);
+
+		// [Claude] 0.9.0 6 listed when no path from the entry block reaches it
+		if(block->unreachable) {
+			sqlite3_bind_int64(sql->unreachable_insert, 1, block_ids[i]);
+			errors += db_step_done(db, sql->unreachable_insert, "an unreachable block");
+		}
 	}
 
 	for(unsigned int i = 0; i < fd->edges->len; i++) {
@@ -1553,6 +1563,8 @@ int db_collect_garbage(sqlite3 *db) {
 			"DELETE FROM \"variables\" WHERE scope_id IN (SELECT id FROM \"gc_dead_scopes\");"
 			"DELETE FROM \"scopes\" WHERE id IN (SELECT id FROM \"gc_dead_scopes\");"
 			"DELETE FROM \"cfg_edges\" WHERE function_id IN (SELECT id FROM \"gc_dead_functions\");"
+			"DELETE FROM \"unreachable_blocks\" WHERE block_id IN (SELECT id FROM \"basic_blocks\""	// [Claude] 0.9.0 6
+			"  WHERE function_id IN (SELECT id FROM \"gc_dead_functions\"));"
 			"DELETE FROM \"basic_blocks\" WHERE function_id IN (SELECT id FROM \"gc_dead_functions\");"
 			"DELETE FROM \"func_params\" WHERE func_id IN (SELECT id FROM \"gc_dead_functions\");"
 			"DELETE FROM \"function_bodies\" WHERE function_id IN (SELECT id FROM \"gc_dead_functions\");");

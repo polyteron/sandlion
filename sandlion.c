@@ -250,22 +250,66 @@ static int cursor_is_in_main_file(struct collector *coll, CXCursor cursor) {
 static int cursor_is_native(struct collector *, CXCursor);
 static enum CXChildVisitResult visit_reference(CXCursor, CXCursor, CXClientData);
 static void function_reference_follow(struct collector *, CXCursor);		// [Claude] 0.9.0 6
-static CXCursor variable_get_definition(CXCursor);
+static CXCursor variable_get_definition(struct collector *, CXCursor);
 
 ////////////////////
-// [Claude] 0.9.0 stage 2 The cursor that stands for a file-scope variable: its definition, or with only tentative
-// ones (int x;) the first declaration; null for an extern declaration without a definition
-static CXCursor variable_get_definition(CXCursor var) {
+// [Claude] 0.9.0 stage 2 The cursor that stands for a file-scope variable: its definition (one with an
+// initializer), or with only tentative ones (int x;) the TU's first tentative definition, which becomes its
+// definition at the TU's end (C11 6.9.2; Clang's VarDecl::getActingDefinition) found by its USR in coll->tentative
+// (tentative_definitions_collect); null for a variable the TU only declares extern. [Claude] 0.9.0 6b was the
+// first declaration: an extern one in a header before the tentative definition (systemd's
+// DLSYM_PROTOTYPE(acl_add_perm); after acl-util.h's extern) made the TU's own definition not its own
+static CXCursor variable_get_definition(struct collector *coll, CXCursor var) {
 
 	CXCursor definition = clang_getCursorDefinition(var);
 
 	if(!clang_Cursor_isNull(definition))
 		return definition;
 
-	if(clang_Cursor_getStorageClass(var) == CX_SC_Extern)
+	char		*usr = cxstring_take(clang_getCursorUSR(var));
+	CXCursor	*tentative = usr ? g_hash_table_lookup(coll->tentative, usr) : NULL;
+
+	g_free(usr);
+	if(tentative == NULL)
 		return clang_getNullCursor();
 
-	return clang_getCanonicalCursor(var);
+	return *tentative;
+}
+
+////////////////////
+// [Claude] 0.9.0 6b One file-scope cursor of the TU: a tentative definition (a variable declared with no
+// initializer, no storage class or static; C11 6.9.2) is recorded by USR in coll->tentative, the first one only
+static enum CXChildVisitResult visit_tentative(CXCursor cursor, CXCursor parent, CXClientData data) {
+
+	struct collector *coll = data;
+
+	if(clang_getCursorKind(cursor) != CXCursor_VarDecl)
+		return CXChildVisit_Continue;
+
+	enum CX_StorageClass	sc = clang_Cursor_getStorageClass(cursor);
+	CXCursor		init = clang_Cursor_getVarDeclInitializer(cursor);
+
+	if((sc != CX_SC_None && sc != CX_SC_Static) || !clang_Cursor_isNull(init))
+		return CXChildVisit_Continue;
+
+	char *usr = cxstring_take(clang_getCursorUSR(cursor));
+
+	if(usr == NULL || g_hash_table_contains(coll->tentative, usr)) {
+		g_free(usr);
+		return CXChildVisit_Continue;
+	}
+	g_hash_table_insert(coll->tentative, usr, g_memdup2(&cursor, sizeof(cursor)));
+
+	return CXChildVisit_Continue;
+}
+
+////////////////////
+// [Claude] 0.9.0 6b The TU's first tentative definition of each file-scope variable (visit_tentative), before the
+// TU is visited, so that variable_get_definition does not depend on the order cursors are visited in
+static void tentative_definitions_collect(struct collector *coll) {
+
+	g_hash_table_remove_all(coll->tentative);
+	clang_visitChildren(clang_getTranslationUnitCursor(coll->tu), &visit_tentative, coll);
 }
 
 ////////////////////
@@ -290,7 +334,7 @@ static int cursor_is_own(struct collector *coll, CXCursor cursor) {
 		return clang_isCursorDefinition(cursor) && !inlined;
 	}
 	if(kind == CXCursor_VarDecl) {
-		CXCursor definition = variable_get_definition(cursor);
+		CXCursor definition = variable_get_definition(coll, cursor);
 
 		return clang_equalCursors(cursor, definition);
 	}
@@ -310,7 +354,7 @@ static void header_variable_keep(struct collector *coll, CXCursor var) {
 	if(parent_kind != CXCursor_TranslationUnit || clang_getCursorLinkage(var) != CXLinkage_Internal)
 		return;
 
-	CXCursor definition = variable_get_definition(var);
+	CXCursor definition = variable_get_definition(coll, var);
 	if(clang_Cursor_isNull(definition) || cursor_is_in_main_file(coll, definition) || !cursor_is_native(coll, definition))
 		return;
 
@@ -654,7 +698,7 @@ static enum CXChildVisitResult visit_tu_cursor(CXCursor cursor, CXCursor parent,
 
 	if(kind == CXCursor_VarDecl) {
 		// [Claude] 0.9.0 stage 2 a file-scope variable defined here: a row in the TU's scope, once
-		if(clang_equalCursors(cursor, variable_get_definition(cursor))) {
+		if(clang_equalCursors(cursor, variable_get_definition(coll, cursor))) {
 			long id = variable_collect(coll, cursor, coll->tu_scope_id, 0, 0, NONE);
 			symbol_define(coll, cursor, id);				// [Claude] 0.9.0 stage 3
 			row_record(coll, "U:", cursor, id);				// [Claude] 0.9.0 step 6.3
@@ -840,6 +884,7 @@ static int tu_collect(struct collector *coll, const char *dir, const char *sourc
 		coll->main_file_id = file_id;
 		coll->tu_scope_id = scope_store(coll, coll->module_scope_id, ST_tu, coll->tu_id);
 		inclusions_collect(coll);
+		tentative_definitions_collect(coll);			// [Claude] 0.9.0 6b
 		clang_visitChildren(clang_getTranslationUnitCursor(coll->tu), &visit_tu_cursor, coll);
 		referenced_functions_collect(coll);				// [Claude] 0.9.0
 		references_resolve(coll);				// [Claude] 0.9.0 step 6.3
@@ -1048,6 +1093,7 @@ static void collector_free(struct collector *coll) {
 	g_array_free(coll->pending, TRUE);		// [Claude] 0.9.0
 	g_hash_table_destroy(coll->queued);
 	g_hash_table_destroy(coll->tu_functions);		// [Claude] 0.9.0 6
+	g_hash_table_destroy(coll->tentative);		// [Claude] 0.9.0 6b
 	g_hash_table_destroy(coll->header_fns);		// [Claude] 0.9.0 step 6.1
 	g_array_free(coll->pending_refs, TRUE);
 	types_free(coll);			// [Claude] 0.9.0
@@ -1124,6 +1170,9 @@ static int collector_run(struct collector *coll, struct run_options *opts, CXCom
 		n_failed++;
 
 	if(link_static(coll))
+		n_failed++;
+
+	if(link_dynamic(coll, opts->db_dir))		// [Claude] 0.9.0 6a, 6b
 		n_failed++;
 
 	clang_CompileCommands_dispose(commands);
@@ -1285,6 +1334,7 @@ int main(int argc,char **argv) {
 			.pending	 = g_array_new(FALSE, FALSE, sizeof(CXCursor)),			// [Claude] 0.9.0
 			.queued		 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
 			.tu_functions	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),	// [Claude] 0.9.0 6
+			.tentative	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free),	// [Claude] 0.9.0 6b
 			.header_fns	 = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, header_function_free),	// [Claude] 0.9.0 6.1
 			.pending_refs	 = g_array_new(FALSE, FALSE, sizeof(struct pending_ref)),
 			.tu_id		= NONE,

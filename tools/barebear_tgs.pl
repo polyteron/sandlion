@@ -22,6 +22,9 @@
 #	G	<start|end>					-Wl,--start-group (-() and -Wl,--end-group (-)): ld
 #							searches the archives between them until none adds an
 #							undefined symbol ([Claude] 0.9.0 step 8.2)#
+#	V	<version script>				[Claude] 0.9.0 6a -Wl,--version-script=X (or
+#							--version-script X) of a CC target, each in order, right
+#							after its T line; relative to B when it lies inside it
 # kind: AR entries are ar; CC entries with -shared in their args are so, other CC entries exe.
 # L and N name a target of the build by its output, or a library from outside the build by cc_name (the -l
 # name: -lz and /usr/lib/x86_64-linux-gnu/libz.so are both z), the other field empty. whole_archive is 1 when
@@ -35,8 +38,11 @@
 #	 |  `-norm_path
 #	 |-index_spec
 #	 |  |-norm_path
-#	 |  `-so_name
-#	 |     `-wl_tokens
+#	 |  |-so_name
+#	 |  |  `-wl_tokens
+#	 |  `-version_scripts
+#	 |     |-wl_tokens
+#	 |     `-rel_path
 #	 `-write_target
 #	    |-target_links
 #	    |  |-arg_groups
@@ -174,6 +180,9 @@ sub rel_path {
 #     $path => {                                # normalized target output
 #         kind    => <string>,                  # ar, so, exe
 #         so_name => <string>,                  # soname of an so, '' when it has none and for ar, exe
+#         scripts => [                          # [Claude] 0.9.0 6a version scripts of a CC target, in order
+#             <string>,                         # relative to the base, or absolute outside it
+#         ],
 #         spec    => <hash>,                    # the target's AR or CC value in %$Spec
 #     },
 # }
@@ -202,6 +211,7 @@ sub index_spec {
 			$Targets{$path} = {
 				kind	=> 'ar',
 				so_name	=> '',
+				scripts	=> [],		# [Claude] 0.9.0 6a
 				spec	=> $t->{AR},
 			};
 		} else {
@@ -210,6 +220,7 @@ sub index_spec {
 			$Targets{$path} = {
 				kind	=> $shared ? 'so' : 'exe',
 				so_name	=> $shared ? so_name($t->{CC}{args}) : '',
+				scripts	=> [version_scripts($t->{CC})],		# [Claude] 0.9.0 6a
 				spec	=> $t->{CC},
 			};
 		}
@@ -243,6 +254,38 @@ sub so_name {
 		return $tokens[$i + 1] if (($w eq '-soname' || $w eq '--soname' || $w eq '-h') && $i < $#tokens);
 	}
 	return '';
+}
+
+# [Claude] 0.9.0 6a version_scripts: the version scripts a CC target's args give ld, in order:
+# --version-script=X, --version-script X (the tokens taken across args, as for so_name); relative to the base
+# when inside it, else normalized absolute; a relative X is taken from the link's directory
+sub version_scripts {
+	my ($cc) = @_;
+	my @tokens = wl_tokens($cc->{args});
+	my @scripts;
+
+	for my $i (0 .. $#tokens) {
+		my $w = $tokens[$i];
+		my $script;
+
+		if ($w =~ m{^--?version-script=(.+)$}) {
+			$script = $1;
+		} elsif (($w eq '--version-script' || $w eq '-version-script') && $i < $#tokens) {
+			$script = $tokens[$i + 1];
+		}
+		next if (!defined($script));
+
+		my $rel = rel_path($cc->{path}, $script);
+
+		if (defined($rel)) {
+			push(@scripts, $rel);
+		} elsif ($script =~ m{^/}) {
+			push(@scripts, norm_path($script));
+		} else {
+			push(@scripts, norm_path("$cc->{path}/$script"));
+		}
+	}
+	return @scripts;
 }
 
 # cc_name: the -l name of a library file: /usr/lib/x86_64-linux-gnu/libz.so -> z,
@@ -457,6 +500,9 @@ sub write_target {
 	}
 
 	print($out "T\t$tg->{kind}\t$t\t$tg->{so_name}\n");
+	for my $script (@{$tg->{scripts}}) {		# [Claude] 0.9.0 6a
+		print($out "V\t$script\n");
+	}
 	for my $in (@inputs) {
 		if ($in->{type} eq 'O') {
 			next if ($seen{$in->{path}}++);

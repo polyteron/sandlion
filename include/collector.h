@@ -21,7 +21,8 @@ enum file_origin {
 
 // [Claude] schema version: written to meta.schema_version when a database is made, checked when one is opened;
 // bump it with every change to db/sandlion.sql
-#define SCHEMA_VERSION	"0.9.2"		// [Claude] 0.9.0 6 implicit_call_expr (0x75); 0.9.2 e_block_kind 9 cleanup
+#define SCHEMA_VERSION	"0.9.4"		// [Claude] 0.9.0 6 implicit_call_expr (0x75); 0.9.2 e_block_kind 9 cleanup;
+					// 0.9.3 unreachable_blocks; 0.9.4 dynamic_bindings
 
 // Node kinds, Redwood's e_tree_kind ids (db/sandlion.sql)
 enum tree_kind {
@@ -191,6 +192,7 @@ struct block {
 	int		loop_depth;
 	long		first_node, last_node;
 	int		has_source;
+	int		unreachable;	// [Claude] 0.9.0 6 no path from the entry block reaches it (cfg.c, after pruning)
 };
 
 ////////////////////
@@ -270,6 +272,7 @@ struct tg_spec {
 	// are the TG's own, each remembering the archive (its L line's) it came from
 	GHashTable	*member_of;	// resolved object path or source path -> archive path, for archive members
 	GHashTable	*archive_ids;	// archive path -> its translation_groups id (tg_store)
+	GPtrArray	*version_scripts;	// [Claude] 0.9.0 6a resolved paths, the V lines in order
 };
 
 ////////////////////
@@ -327,6 +330,8 @@ struct collector {
 	GHashTable		*queued;
 	// [Claude] 0.9.0 6 the TU's file-scope function declarations by name (CXCursor *), for cleanup functions
 	GHashTable		*tu_functions;
+	// [Claude] 0.9.0 6b the TU's first tentative definition of each file-scope variable by USR (CXCursor *)
+	GHashTable		*tentative;
 	// [Claude] 0.9.0 step 6.1 the pending header functions by USR (struct header_fn), and the one whose
 	// references visit_reference is recording (NULL while it follows an own function or a variable)
 	GHashTable		*header_fns;
@@ -410,6 +415,42 @@ void		references_resolve(struct collector *);				// [Claude] 0.9.0 stage 3
 
 // link.c [Claude] 0.9.0 step 7
 int		link_static(struct collector *);
+int		link_dynamic(struct collector *, const char *);	// [Claude] 0.9.0 6a, 6b
+
+// versions.c [Claude] 0.9.0 6a version scripts, as ld reads and matches them
+enum vers_lang {
+	VL_C	= 1,
+	VL_CXX	= 2,
+	VL_JAVA	= 4
+};
+
+// a pattern: literal (a name, ld's htab) or a glob, and its language (extern "C++" { ... })
+struct vers_expr {
+	char	*pattern;
+	int	literal;
+	int	lang;
+};
+
+// a head's literal patterns, and its globs in ld's list order (head->remaining)
+struct vers_head {
+	GPtrArray	*literals;
+	GPtrArray	*remaining;
+};
+
+// a version node: its name ("" for the anonymous one), heads, the nodes it depends on (char *) and its index
+// (vernum, 0 for the anonymous one)
+struct vers_node {
+	char		*name;
+	struct vers_head globals;
+	struct vers_head locals;
+	GPtrArray	*deps;
+	int		vernum;
+};
+
+GPtrArray *	versions_read(GPtrArray *);
+struct vers_expr * versions_match(struct vers_head *, struct vers_expr *, const char *);
+struct vers_node * versions_find(GPtrArray *, const char *, int *);
+void		versions_free_node(gpointer);
 
 // archives.c [Claude] 0.9.0 step 8.2
 GHashTable *	archives_pull_members(struct tg_spec *, sqlite3 *, const char *);

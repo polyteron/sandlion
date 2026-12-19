@@ -10,6 +10,10 @@
 // EDGE_BRANCH marks the true side, the false side has neither EDGE_BRANCH nor EDGE_REGULAR.
 // Blocks with no predecessors are kept: code after a return, break or goto is unreachable but still has a block.
 // Empty blocks that only pass control on are removed once the function is built.
+// [Claude] 0.9.0 6 As Clang's code generation (CGStmt.cpp): an if's join, a for's or switch's exit that no edge
+// reaches is not made (Clang drops a block nothing branched to, EmitBlock(.., IsFinished)), so control does not
+// continue past it and no cleanup runs from it. Once built, every block no path from the entry block reaches is
+// marked unreachable (unreachable_blocks).
 // [Claude] 0.9.0 6 Cleanups: a declaration's implicit_call_expr (IC_CLEANUP) is not run where it is declared. From
 // the declaration on it is active; every path that leaves its block runs it, after the ones declared later in that
 // order back: falling off the block's end, return (every active one), break and continue (those declared inside
@@ -76,6 +80,23 @@ static void cfg_add_edge(struct function_data *fd, long origin, long dest, unsig
 	g_array_append_val(fd->edges, edge);
 
 	return;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 Whether an edge enters the block. Asked of an if's join and a for's or switch's exit once their
+// statement is built: only the statement's own paths (fall-through, break) lead there, a goto targets its label's
+// block, so every edge into them exists by then
+static int cfg_block_is_reached(struct function_data *fd, long block) {
+
+	for(unsigned int i = 0; i < fd->edges->len; i++) {
+		struct edge *edge = &g_array_index(fd->edges, struct edge, i);
+
+		if(edge->dest == block)
+			return 1;
+
+	}
+
+	return 0;
 }
 
 ////////////////////
@@ -230,6 +251,10 @@ static long cfg_build_if(struct cfg_ctx *ctx, long idx, long cur) {
 	else
 		cfg_add_edge(fd, eval, join, 0);
 
+	// [Claude] 0.9.0 6 every branch left (return, break, continue, goto): no join, control does not continue
+	if(!cfg_block_is_reached(fd, join))
+		return NONE;
+
 	return join;
 }
 
@@ -354,6 +379,10 @@ static long cfg_build_for(struct cfg_ctx *ctx, long idx, long cur) {
 	if(node.op[1] != NONE)
 		cfg_add_edge(fd, head, exit, 0);
 
+	// [Claude] 0.9.0 6 for(;;) with no break: no exit, control does not continue (nor do the cleanups below run)
+	if(!cfg_block_is_reached(fd, exit))
+		exit = NONE;
+
 	exit = cfg_run_cleanups(ctx, exit, ctx->cleanups, mark);		// [Claude] 0.9.0 6
 	g_array_set_size(ctx->cleanups, mark);
 
@@ -395,6 +424,10 @@ static long cfg_build_switch(struct cfg_ctx *ctx, long idx, long cur) {
 	ctx->break_mark = saved_break_mark;
 	ctx->switch_eval = saved_switch;
 	ctx->has_default = saved_default;
+
+	// [Claude] 0.9.0 6 a default and no break or fall-through out of the body: no exit, control does not continue
+	if(!cfg_block_is_reached(fd, exit))
+		return NONE;
 
 	return exit;
 }
@@ -589,14 +622,18 @@ static void cfg_prune_empty_blocks(struct function_data *fd) {
 	unsigned int	n_blocks = fd->blocks->len;
 	long		forward[n_blocks];
 	long		n_out[n_blocks];
+	long		n_in[n_blocks];		// [Claude] 0.9.0 6
 	long		renumber[n_blocks];
 
 	for(unsigned int i = 0; i < n_blocks; i++) {
 		forward[i] = NONE;
 		n_out[i] = 0;
+		n_in[i] = 0;
 	}
-	for(unsigned int i = 0; i < fd->edges->len; i++)
+	for(unsigned int i = 0; i < fd->edges->len; i++) {
 		n_out[g_array_index(fd->edges, struct edge, i).origin]++;
+		n_in[g_array_index(fd->edges, struct edge, i).dest]++;
+	}
 
 	for(unsigned int i = 0; i < fd->edges->len; i++) {
 		struct edge	*edge = &g_array_index(fd->edges, struct edge, i);
@@ -621,10 +658,15 @@ static void cfg_prune_empty_blocks(struct function_data *fd) {
 		forward[i] = to;
 	}
 
-	// Kept blocks in their original order
+	// Kept blocks in their original order. [Claude] 0.9.0 6 An empty block no edge enters or leaves (an if's join
+	// or a loop's or switch's exit nothing reached) is dropped too, as Clang deletes such a block
 	GArray *kept = g_array_new(FALSE, FALSE, sizeof(struct block));
 	for(unsigned int i = 0; i < n_blocks; i++) {
-		if(forward[i] != NONE) {
+		struct block	*block = &BLOCK(fd, i);
+		int		is_orphan = block->kind == BK_normal && block->first_node == NONE && !block->has_source
+				  && n_in[i] == 0 && n_out[i] == 0;
+
+		if(forward[i] != NONE || is_orphan) {
 			renumber[i] = NONE;
 			continue;
 		}
@@ -654,6 +696,41 @@ static void cfg_prune_empty_blocks(struct function_data *fd) {
 	g_array_free(fd->edges, TRUE);
 	fd->blocks = kept;
 	fd->edges = edges;
+
+	return;
+}
+
+////////////////////
+// [Claude] 0.9.0 6 Mark every block no path from the entry block reaches (struct block unreachable): a walk over the
+// edges from the entry block, the blocks it does not visit
+static void cfg_mark_unreachable(struct function_data *fd) {
+
+	unsigned int	n_blocks = fd->blocks->len;
+	int		visited[n_blocks];
+	long		stack[n_blocks];
+	unsigned int	depth = 0;
+
+	for(unsigned int i = 0; i < n_blocks; i++)
+		visited[i] = 0;
+
+	visited[fd->entry] = 1;
+	stack[depth++] = fd->entry;
+	while(depth > 0) {
+		long block = stack[--depth];
+
+		for(unsigned int i = 0; i < fd->edges->len; i++) {
+			struct edge *edge = &g_array_index(fd->edges, struct edge, i);
+
+			if(edge->origin != block || visited[edge->dest])
+				continue;
+
+			visited[edge->dest] = 1;
+			stack[depth++] = edge->dest;
+		}
+	}
+
+	for(unsigned int i = 0; i < n_blocks; i++)
+		BLOCK(fd, i).unreachable = !visited[i];
 
 	return;
 }
@@ -740,6 +817,7 @@ void cfg_build_function(struct function_data *fd) {
 	g_ptr_array_free(ctx.goto_cleanups, TRUE);
 
 	cfg_prune_empty_blocks(fd);
+	cfg_mark_unreachable(fd);		// [Claude] 0.9.0 6
 
 	return;
 }

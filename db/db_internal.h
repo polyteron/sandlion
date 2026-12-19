@@ -37,6 +37,7 @@ struct db_statements {
 	sqlite3_stmt	*function_insert;
 	sqlite3_stmt	*block_insert;
 	sqlite3_stmt	*edge_insert;
+	sqlite3_stmt	*unreachable_insert;	// [Claude] 0.9.0 6
 	sqlite3_stmt	*body_find;		// [Claude] 0.9.0 entities
 	sqlite3_stmt	*body_insert;
 	sqlite3_stmt	*param_insert;

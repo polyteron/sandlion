@@ -644,6 +644,275 @@ stay element nodes.
       continue, a goto out of an inner block). SCHEMA_VERSION 0.9.2. The
       runs above were made without it (cfg.c, collector.h and sandlion.sql
       had not been extracted).                           [DONE, untested]
+      Checked on libsystemd.so.0.45.0's DB: 11165 cleanup blocks, each
+      holding an implicit_call_expr, and every implicit_call_expr in one;
+      each cleanup block has a successor. 24 cleanup blocks have no
+      predecessor: a cfg.c logic error. cfg_build_for always makes its exit
+      block (cfg_new_block), cfg_build_if its join block, cfg_ensure_block
+      a fresh block after a jump; when no edge reaches it (for(;;) left
+      only by return/continue, an if whose branches all return) it is
+      still returned as cur, and cfg_build_block / cfg_build_for hand it
+      to cfg_run_cleanups, which only treats NONE as no path. The cleanup
+      chain hangs off a dead block; cfg_prune_empty_blocks then removes
+      that empty block, leaving the chain with no predecessor.
+      cg_pid_get_path: for(;;) exits only by return (cleanups path, line,
+      f run correctly on each, blocks 59330-59333) or continue (line,
+      59311/59315); the for's exit block is reached by nothing, and f's
+      fall-off cleanup (59334) was run from it. json_log_internal: an
+      if/else chain whose branches all return, the join reached by
+      nothing. The other three without for(;;) are the same if-join
+      case: the scope's last statement is an if/else every branch of
+      which returns (log_syntax_internal, detect_vm_hypervisor; in
+      detect_vm_dmi a case block's, for its variable s). In
+      json_log_internal and log_syntax_internal the variable is
+      _saved_errno_ (a cleanup macro of systemd's, not in log.h); the
+      LOG macros are in the returns, not the cause. The 20 for(;;)
+      functions are not each checked for a break. A predecessor check at
+      build time is wrong: a label's
+      block gets its goto edges only after the walk (cfg_run_goto_cleanups),
+      before cfg_prune_empty_blocks. Fix undecided.                  [OPEN]
+      test/cleanup_cfg_test.sh: Sandlion's blocks for functions picked
+      from a TG database (every dead-cleanup function; per goto, break,
+      continue and return only, the smallest few) against GCC's CFG after
+      EH lowering (-fdump-tree-cfg-lineno, the build's own command) and
+      Clang's (analyzer debug.DumpCFG, -analyze-function). On a reduced
+      cg_pid_get_path both show the same case: Clang 18 keeps a
+      CleanupFunction block with no predecessor, GCC removes its
+      unreachable blocks ("Removing basic block").
+      First run (libsystemd.so.0.45.0, Clang 23, GCC 14): Clang's CFG has
+      a CleanupFunction block with no predecessor in exactly the 24
+      functions Sandlion has one in, one each, and none in the 8 others
+      (goto, break, continue, return only). GCC's count is every block it
+      removes in its cfg pass, not cleanups alone (0 in 11 of the 24).
+      That comparison was against the wrong things: Clang's analyzer CFG
+      is not what Clang generates code from, and GCC's cfg dump comes
+      after the eh pass routed the cleanups and after the cfg pass
+      dropped unreachable blocks. Requirement (owner): whatever Sandlion
+      does must be compiler accurate, checked against what the compilers
+      generate. The test now also dumps GCC's gimple and eh passes and
+      Clang's IR. On the reduced cg_pid_get_path, both compilers' code
+      has no fall-off path to f's cleanup: GCC's eh pass reaches it only
+      from finally_tmp case 0 (the returns), Clang's IR only from its
+      cleanup switch's default (the returns). Sandlion's fall-off cleanup
+      block is in neither. On the build (GCC 14 eh pass, Clang 23 IR,
+      checked by hand):
+        cg_pid_get_path (for(;;)): f's cleanup is one copy in each
+          compiler, reached from 7 returns (2 before the loop, 5 in it,
+          GCC through finally_tmp case 0, Clang through its cleanup
+          switch's default); Sandlion's 7 live fclosep(&f) blocks are
+          those 7. The continues run line's cleanup and go back to the
+          loop in all three. No fall-off path in either compiler: block
+          2344 is Sandlion's alone.
+        json_log_internal (if-join): _reset_errno_(&_saved_errno_) is
+          reached from 4 returns in each compiler (GCC 4 gotos, Clang 4
+          predecessors); Sandlion's 4 live blocks match, 85552 is
+          Sandlion's alone.
+      The other 22 not checked one by one. The test's gimple cut was
+      empty (that dump has no ";; Function" headers); fixed.         [OPEN]
+      How each compiler decides (sources: GCC 14.4.0, LLVM 23.1.6):
+        GCC: tree-eh.cc lower_try_finally gives the finally a fall-through
+          destination only when gimple_seq_may_fallthru(try body)
+          (gimple-low.cc): the body's last statement after lowering;
+          goto, return, switch, cond, noreturn call: no; try/finally: both
+          parts; anything else (a label) yes. Conservative by design
+          ("if we're wrong, we'll just delete the extra code later"). The
+          lowered form decides: gimplify_cond_expr emits the jump over the
+          else and the end label only when the then-branch may fall
+          through (block_may_fallthru, tree.cc), so an if/else whose
+          branches all return ends in a return; a for(;;) without break
+          ends in its back goto (cg_pid_get_path's eh dump). How the C
+          front end lowers loops and switches (when the break label is
+          emitted) is in c-family, not in the files received.
+        Clang: CGCleanup.cpp PopCleanupBlock: a fall-through exists only
+          when there is an insertion block (Builder.GetInsertBlock()).
+          After return/goto/break the insertion point is cleared; CGStmt.cpp
+          EmitStmt then skips statements without a label (no code), and a
+          join or loop exit block nothing branched to is dropped when
+          finished. Edge-based, decided as the statement is emitted; a
+          goto's target is its label's own block, not a join, so forward
+          gotos do not matter here.
+      Both give the same code for the 2 traced functions.
+      Decided (owner): Clang's model, edge-based; unreachable blocks are
+      flagged, in a table of their own, not a column.               [SETTLED]
+      Done, SCHEMA_VERSION 0.9.3:
+        cfg_build_if returns NONE when no edge reaches its join,
+          cfg_build_for when no break reaches its exit (for(;;)), so the
+          for's cleanups do not run from it, cfg_build_switch when no
+          break, fall-through or missing default reaches its exit (Clang:
+          EmitBlock(ContBlock/LoopExit/SwitchExit, IsFinished) deletes a
+          block nothing branched to). cfg_block_is_reached asks it once
+          the statement is built: only the statement's own paths lead
+          there, a goto targets its label's own block.
+        cfg_prune_empty_blocks also drops an empty normal block no edge
+          enters or leaves (such a join or exit).
+        cfg_mark_unreachable, after pruning: a walk from the entry block;
+          every block it does not reach is struct block unreachable,
+          written to unreachable_blocks (block_id), deleted with the
+          function's blocks (db_delete_tu, the GC).
+        while, do: unchanged. Clang always emits do's condition block,
+          reached or not, so code after do { return; } while (c) stays
+          connected through it, as Sandlion's.
+        gc_test compares unreachable_blocks and checks it for missing
+          blocks; cleanup_cfg_test re-checks a previous report's dead
+          functions (was_dead), lists each function's unreachable blocks,
+          and totals the TG database's (dead cleanup blocks: expect 0).
+                                                                     [DONE]
+        Run (libsystemd.so.0.45.0): builds clean; gc_test reference and
+        work equal in every table, no missing references; basic_blocks
+        96621 -> 96587 and cfg_edges 122455 -> 122421 (34 each, the 24
+        dead cleanup blocks among them); cleanup blocks no edge reaches:
+        0; the 24 former dead functions have no unreachable block.
+        unreachable_blocks: 10 (return 5, cleanup 1, eval 1, loop_eval 1,
+        normal 1, f_exit 1), which functions not yet looked at; the
+        cleanup one has a predecessor (it would be the open
+        statements-after-a-jump case, not verified). Clang's analyzer
+        still keeps its fall-off CleanupFunction blocks (not codegen).
+      Not done:
+        constant conditions: Clang gives while (1) / for (;1;) no exit
+          branch (EmitBoolCondBranch on the folded condition), an if with
+          a constant condition only its taken arm unless the other has a
+          label, a switch on a constant only its matching case
+          (ConstantFoldsToSimpleInteger). Sandlion would need the folded
+          value while building the CFG (clang_Cursor_Evaluate when the
+          node is added, kept in memory; not Clang's exact test).  [OPEN]
+        statements after a jump: Clang's EmitStmt emits no code for a
+          statement with no label in it (ContainsLabel); Sandlion builds
+          its blocks (now flagged unreachable), and cleanups at the end of
+          their scope still run from them (cleanup blocks flagged
+          unreachable, where Clang has none). Modelling it exactly needs
+          ContainsLabel (clang/lib/CodeGen/CodeGenFunction.cpp, not
+          received).                                                 [OPEN]
+      The 10 unreachable blocks, by the run's listing: freeze's f_exit
+        (freeze never returns: correct); a return block with no
+        predecessor in _hashmap_merge, set_merge, _hashmap_move,
+        _hashmap_get_strv (4 such return blocks were there before the
+        join/exit change); _hashmap_dump_entries_sorted: eval, loop_eval,
+        normal, return and cleanup blocks reached only from each other.
+        Why the hashmap.c ones are unreachable: not checked (needs the
+        source).                                                     [OPEN]
+
+6a EXPORTS
+    - TG list: V <version script> after a CC target's T line, each
+      --version-script in order (relative to B inside it); barebear_tgs.pl
+      version_scripts; tgs.c reads them into struct tg_spec
+      version_scripts (GPtrArray of resolved paths). 14 V lines in the
+      systemd spec (libsystemd.sym among them).                      [DONE]
+    - versions.c: version scripts read and matched as ld does (binutils
+      2.44): the lexer of ldlex.l (VERS_SCRIPT/VERS_NODE), the grammar of
+      ldgram.y (vers_nodes), lang_new_vers_pattern and realsymbol (literal
+      or glob), lang_finalize_version_expr_head (literals apart, globs in
+      ld's list order: last written first), lang_register_vers_node
+      (append, vernum, anonymous/duplicate tag errors), lang_vers_match
+      (a C name matches every language's patterns by itself: no
+      demangled form), bfd_find_version_for_sym (linker.c) as
+      versions_find. Checked with a harness: literal global beats another
+      node's local "*", local "*" hides, a local literal overrides a
+      global glob, no match = exported unversioned.                  [DONE]
+    - link_dynamic (link.c), after link_static every run, archives
+      skipped: a shared library exports each definition of its TUs with
+      default or protected visibility (elflink.c: bfd_link_dll makes them
+      dynamic, hidden/internal are forced local), unless its version
+      scripts hide it, with its version node (_bfd_elf_link_assign_sym_
+      version: hidden only when a node matched and hide). Shared library
+      and executable import what the static link left unbound, not
+      hidden. The dynamic scope (e_scope_type 1, bound to the TG) is
+      cleared and refilled each run; an export has p_entity_id, an import
+      none (its version comes with 6b). Link names more than one TU
+      defines are not exported (counted).                    [DONE, untested]
+    - First run (libsystemd.so.0.45.0): exports 887 in the binary
+      (nm -D --with-symbol-versions), 887 by Sandlion, none different
+      either way, names and version nodes. Imports: 257 in the binary,
+      349 by Sandlion: 2 the compiler adds and 7 from inputs outside the
+      build, and 101 Sandlion imported that the binary does not, the same
+      101 section 2 lists: referenced only from code --gc-sections drops
+      (the build compiles with -ffunction-sections -fdata-sections and
+      links with --gc-sections).                                  [FOUND]
+    - db_link_gc_mark: --gc-sections per function and variable, from
+      bfd_elf_gc_sections' roots (elflink.c): a shared library's exported
+      symbols (bfd_elf_gc_mark_dynamic_ref_symbol), constructors and
+      destructors (.init_array/.fini_array, KEPT by the linker script),
+      an executable's main; a kept one keeps every func_ref/var_ref target
+      of its tree (body, initializer). Imports are now only the unbound
+      symbols whose stub kept code reaches. Not modelled: retain
+      (SHF_GNU_RETAIN), note sections, __start_/__stop_ named sections.
+      Dry run on an older database, sd_* standing in for the exports:
+      3814 functions and 12097 variables kept (0.08 s), 256 imports.
+                                                                     [DONE]
+      Run: imports 257 in the binary, 251 by Sandlion. Binary only:
+      __stack_chk_fail, __tls_get_addr, fwrite (calls the compiler adds;
+      fwrite is fputs rewritten). Sandlion only: abs (inlined by the
+      compiler, no object references it), __start_/__stop_SYSTEMD_BUS_
+      ERROR_MAP (ld defines them: section attributes not collected),
+      pthread_atfork (libc_nonshared.a, outside the build, defines it in
+      the output). symbols_test section 4 now sorts Sandlion's extra
+      imports by cause from the binaries: defined by the output itself,
+      referenced by no object, the rest (expect 0).
+      Run with the classification: exports 887/887 equal; imports: the
+      binary's extra 3 all calls the compiler adds, Sandlion's extra 4:
+      3 the output defines itself (__start_/__stop_SYSTEMD_BUS_ERROR_MAP,
+      pthread_atfork), 1 no object references (abs); the rest 0.  [VERIFIED]
+
+6b IMPORTS BOUND TO NEEDED LIBRARIES
+    - As ld binds at link time: each import to the first of the TG's
+      needed libraries (N lines, link order) whose dynamic scope exports
+      the name, taking that export's version (what the output requires,
+      its verneed). Libraries outside the build have no database: their
+      symbols stay unbound (libc and the like). Table dynamic_bindings
+      (symbol_id, needed_seq, provider_symbol_id: the export's row in the
+      library's own database), SCHEMA_VERSION 0.9.4; the import's version
+      set from the export. link_bind_needed (link.c) after link_dynamic's
+      commit, db_link_dynamic_bind (db_link.c): ATTACH the library's TG
+      database (out of any transaction), bind, DETACH. A library not
+      collected is reported and skipped. link_dynamic now takes the -D
+      directory.                                           [DONE, untested]
+    - test/dynamic_test.sh: an executable linking a library of the build
+      (fewest objects: build/systemd-userwork, libsystemd-shared-262.so),
+      the library collected first. Checks against the binaries: the
+      library's exports vs its nm -D (name@@NODE), the executable's bound
+      imports (name@VERSION) vs its nm -D undefined symbols the library
+      defines, both ways, and imports left unbound the library exports
+      (expect 0 each).
+    - First run (systemd-volatile-root, libsystemd-shared-262.so, 129 s):
+      the executable imported nothing, so nothing was bound: the import
+      query skipped references stored hidden, and libclang gives a
+      declaration -fvisibility=hidden's visibility while the compiler
+      applies it to definitions only. Filter removed.
+      libsystemd-shared exports: 6960 in the binary, 6929 by Sandlion, 0
+      extra; missing: __start_/__stop_SYSTEMD_BUS_ERROR_MAP and _OPTIONS
+      (ld's, version SD_SHARED), 27 sym_acl_* (dlopen pointers), cause
+      not known: dynamic_test now prints what the database has for each.
+                                                                  [FOUND]
+      Verified on the run's databases: the executable's 34 module-scope
+      symbols (libc's mount, mkdir, __errno_location too) were stored
+      hidden: its objects compile with -fvisibility=hidden alone, while
+      libsystemd's 203 have -fvisibility=hidden then =default; the binary
+      imports them dynamically, which a hidden reference cannot be. The
+      filter's removal stands.                                 [VERIFIED]
+      sym_acl_*: acl-util.c line 18 on is DLSYM_PROTOTYPE(acl_add_perm);
+      = typeof(&acl_add_perm) sym_acl_add_perm; a tentative definition
+      (C11 6.9.2), after acl-util.h's extern declaration. Clang gives a
+      tentative definition no definition cursor, and variable_get_
+      definition then took the canonical (first) declaration, the header's
+      extern: the TU's tentative definition was not its own, never
+      collected. Fixed: tentative_definitions_collect records each
+      variable's first tentative definition (no initializer:
+      clang_Cursor_getVarDeclInitializer; no storage class or static) by
+      USR before the TU is visited (coll->tentative); variable_get_
+      definition takes the definition, else that, else none (Clang's
+      VarDecl::getActingDefinition).                                 [DONE]
+    - Run (systemd-volatile-root, libsystemd-shared-262.so, 126 s):
+      exports 6960 in the binary, 6956 by Sandlion, the 4 missing ld's
+      __start_/__stop_ (SYSTEMD_BUS_ERROR_MAP, SYSTEMD_OPTIONS), 0 extra;
+      bindings 23 in the binary, 23 by Sandlion, name@VERSION equal both
+      ways; 0 left unbound. symbols_test and gc_test to be run again (the
+      tentative-definition fix changes every TU's definitions).  [VERIFIED]
+    - Not modelled: an executable's exports (-E, or symbols a shared
+      library it links needs), .symver (versioned definitions, exist_ver),
+      --exclude-libs, -Bsymbolic.                                    [OPEN]
+    - symbols_test.sh section 4: the output's dynamic symbol table (nm -D,
+      the binary the linker built) against the dynamic scope: exports as
+      name@@NODE both ways (expect 0 each), imports by name (beyond the
+      compiler's calls and inputs outside the build).                [DONE]
       Not covered: cleanups inside statement expressions (the CFG does
       not descend into expressions); a goto's cleanup blocks take depth
       0. The CPG's calls will take implicit_call_expr as well as call.
@@ -696,7 +965,9 @@ stay element nodes.
       GCC's reasoning.                                           [DEFERRED]
     - expr_add_cleanup_call left the addrof node's op[0] empty; a
       written &x has its operand node there (expr_set_op). Now op[0] =
-      the var_ref node.                                    [DONE, untested]
+      the var_ref node. Checked on libsystemd.so.0.45.0's DB (schema
+      0.9.2): all 1718 implicit_call_expr have IC_CLEANUP, and each one's
+      addrof op_a is its var_ref; no written addrof has op_a NULL.  [DONE]
     - db_step_done's error message names db_insert_function() for every
       caller (not made generic when the helper became shared). Now names
       db_step_done().                                                [DONE]

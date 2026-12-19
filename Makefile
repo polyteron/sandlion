@@ -15,7 +15,7 @@ LDFLAGS		+= -Wl,-rpath,$(LLVM_LIBDIR)
 LDLIBS		+= $(shell pkg-config --libs glib-2.0 sqlite3) -L$(LLVM_LIBDIR) -lclang
 
 # [Claude] 0.9.0 5d the db layer (db/, was db/sql.o); 5e the store layer (store/)
-OBJS		= sandlion.o cursors.o macros.o files.o statements.o expressions.o cfg.o types.o tgs.o entities.o link.o archives.o \
+OBJS		= sandlion.o cursors.o macros.o files.o statements.o expressions.o cfg.o types.o tgs.o entities.o link.o archives.o versions.o \
 		  db/db.o db/db_schema.o db/db_write.o db/db_read.o db/db_link.o db/db_signature.o \
 		  store/store.o store/files.o store/literals.o store/entities.o store/functions.o store/types.o
 

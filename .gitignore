@@ -3,6 +3,7 @@ tools/tu_symbols
 *.o
 db/schema.h
 db/schema.h.tmp
+transport.sh
 *.db
 *.db-wal
 *.db-shm

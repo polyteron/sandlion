@@ -169,7 +169,7 @@ echo
 echo "== rows per table, reference and work (expect the same)"
 printf "%-20s %10s %10s %s\n" table reference work ""
 for t in translation_units functions func_params variables symbols declarations source_locations scopes trees \
-	 basic_blocks cfg_edges function_bodies raw_literals; do
+	 basic_blocks cfg_edges unreachable_blocks function_bodies raw_literals; do		# [Claude] 0.9.0 6 unreachable_blocks
 	r=$(count "$REF" $t)
 	w=$(count "$WORK" $t)
 	printf "%-20s %10s %10s %s\n" $t "$r" "$w" "$([ "$r" = "$w" ] || echo DIFFERS)"
@@ -204,7 +204,9 @@ q "$WORK" "SELECT 'func_ref or var_ref to a missing row' AS check_, COUNT(*) AS 
    UNION ALL SELECT 'scope with a missing parent', COUNT(*) FROM scopes
      WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM scopes)
    UNION ALL SELECT 'basic block of a missing function', COUNT(*) FROM basic_blocks
-     WHERE function_id NOT IN (SELECT id FROM functions);"
+     WHERE function_id NOT IN (SELECT id FROM functions)
+   UNION ALL SELECT 'unreachable block that is no block', COUNT(*) FROM unreachable_blocks
+     WHERE block_id NOT IN (SELECT id FROM basic_blocks);"
 echo
 echo "== sandlion errors in $LOG (lines with 'cannot' or ' - '; first 20)"
 grep -E "cannot| - " "$LOG" | head -20

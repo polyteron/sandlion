@@ -190,6 +190,7 @@ void tg_free(struct tg_spec *tg) {
 	g_ptr_array_free(tg->statics, TRUE);
 	g_ptr_array_free(tg->needed, TRUE);
 	g_ptr_array_free(tg->inputs, TRUE);		// [Claude] 0.9.0 step 8.2
+	g_ptr_array_free(tg->version_scripts, TRUE);	// [Claude] 0.9.0 6a
 	g_hash_table_destroy(tg->so_names);
 	g_hash_table_destroy(tg->targets);		// [Claude] 0.9.0
 	g_hash_table_destroy(tg->member_of);		// [Claude] 0.9.0 step 8
@@ -226,6 +227,7 @@ struct tg_spec * tg_read(const char *file, const char *tg_path) {
 	tg->targets  = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);	// [Claude] 0.9.0 types.db
 	tg->member_of   = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);	// [Claude] 0.9.0 step 8
 	tg->archive_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	tg->version_scripts = g_ptr_array_new_with_free_func(g_free);		// [Claude] 0.9.0 6a
 
 	while(getline(&line, &size, in) != -1) {
 		line[strcspn(line, "\n")] = '\0';
@@ -283,6 +285,10 @@ struct tg_spec * tg_read(const char *file, const char *tg_path) {
 			struct tg_link *link = tg_add_link(tg->needed, link_keys, "N:", fields[1], fields[2], 0);
 
 			tg_add_input(tg, TI_shared, NULL, link, 0);
+		}
+		// [Claude] 0.9.0 6a the output's version scripts, in order
+		else if(in_tg && tg->base && n >= 2 && strcmp(fields[0], "V") == 0) {
+			g_ptr_array_add(tg->version_scripts, path_canonicalize(tg->base, fields[1]));
 		}
 		else if(in_tg && n >= 2 && strcmp(fields[0], "G") == 0) {
 			tg_add_input(tg, strcmp(fields[1], "start") == 0 ? TI_group_start : TI_group_end, NULL, NULL, 0);
